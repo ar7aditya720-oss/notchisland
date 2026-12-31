@@ -3,12 +3,18 @@
   <h1>NotchIsland</h1>
   <p><strong>A lightweight, adaptive, glassmorphic Windows Dynamic Island &amp; Control Center built with Tauri 2 (Rust + WebView2).</strong></p>
   <p>
+    <a href="https://ar7aditya720-oss.github.io/notchisland/"><img alt="Download Website" src="https://img.shields.io/badge/Website-Download%20Page-3b82f6?style=for-the-badge&logo=googlechrome&logoColor=white" /></a>
+    <a href="https://github.com/ar7aditya720-oss/notchisland/releases/latest/download/NotchIsland.exe"><img alt="Download Windows exe" src="https://img.shields.io/badge/Download-NotchIsland.exe-22c55e?style=for-the-badge&logo=windows&logoColor=white" /></a>
+  </p>
+  <p>
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=flat-square&logo=windows" />
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-2.x-24C8DB?style=flat-square&logo=tauri" />
     <img alt="Rust" src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust" />
     <img alt="Frontend" src="https://img.shields.io/badge/Frontend-HTML%20%7C%20CSS%20%7C%20Vanilla%20JS-3b82f6?style=flat-square" />
   </p>
 </div>
+
+> **Quick Download:** Visit the **[NotchIsland Download Website](https://ar7aditya720-oss.github.io/notchisland/)** or grab **[NotchIsland.exe (latest release)](https://github.com/ar7aditya720-oss/notchisland/releases/latest/download/NotchIsland.exe)** directly — no build required. *(If Windows SmartScreen appears, click **More info → Run anyway**.)*
 
 ---
 
