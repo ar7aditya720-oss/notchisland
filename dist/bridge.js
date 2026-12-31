@@ -152,6 +152,23 @@
     })
     .catch(() => {});
 
+  // Horizontal notch drag position sync (persists across launches)
+  window.__TAURI__.event
+    ?.listen('notch:position-changed', ({ payload: ratio }) => {
+      if (typeof ratio === 'number' && Number.isFinite(ratio)) {
+        const clamped = Math.max(0, Math.min(1, ratio));
+        localStorage.setItem('notch_pos_x_ratio', String(clamped));
+        window.dispatchEvent(new CustomEvent('native:position', { detail: clamped }));
+      }
+    })
+    .catch(() => {});
+
+  // Restore saved horizontal position on launch
+  const savedPosX = Number(localStorage.getItem('notch_pos_x_ratio'));
+  if (Number.isFinite(savedPosX) && localStorage.getItem('notch_pos_x_ratio') !== null) {
+    invoke('set_notch_x_ratio', { ratio: Math.max(0, Math.min(1, savedPosX)) }).catch(() => {});
+  }
+
   window.NativeIsland = {
     getMedia: () => invoke('get_media_info'),
     mediaAction: (action) => invoke('media_control', { action }),
@@ -168,6 +185,8 @@
     copyText: (text) => invoke('set_clipboard_text', { text }),
     readClipboard: () => invoke('get_clipboard_text'),
     setHoverDelay: (ms) => invoke('set_hover_delay', { ms }),
+    startNotchDrag: () => invoke('start_notch_drag'),
+    setNotchXRatio: (ratio) => invoke('set_notch_x_ratio', { ratio }),
     openUrl: (url) => invoke('open_external_url', { url }),
     hideToTray: () => invoke('hide_to_tray'),
     openSettings: () => invoke('open_settings_window'),

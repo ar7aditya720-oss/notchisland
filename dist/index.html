@@ -304,7 +304,10 @@
     margin-bottom: 8px;
     position: relative;
     z-index: 30;
+    cursor: grab;
   }
+  .top-nav:active { cursor: grabbing; }
+  .top-nav button, .top-nav svg { cursor: pointer; }
   .tabs { display: flex; gap: 1px; flex-wrap: nowrap; min-width: 0; align-items: center; }
   .top-actions { display: flex; gap: 2px; align-items: center; flex-shrink: 0; z-index: 35; }
 
@@ -1139,8 +1142,49 @@
     });
   }
 
-  // Click compact pill to expand immediately
+  // Horizontal drag-to-move (Left <-> Right) on compact pill & expanded top bar
+  let didDragCompact = false;
+  const attachHorizontalDrag = (el, ignoreSelector, onDidDrag) => {
+    if (!el) return;
+    let tracking = false;
+    let started = false;
+    let startX = 0;
+
+    el.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      if (ignoreSelector && ev.target.closest(ignoreSelector)) return;
+      tracking = true;
+      started = false;
+      startX = ev.screenX;
+    });
+    window.addEventListener('pointermove', (ev) => {
+      if (!tracking || started) return;
+      if (Math.abs(ev.screenX - startX) >= 5) {
+        started = true;
+        onDidDrag?.();
+        resetIdleHideTimer();
+        window.NativeIsland?.startNotchDrag?.().catch(() => {});
+      }
+    });
+    const endTrack = () => { tracking = false; started = false; };
+    window.addEventListener('pointerup', endTrack);
+    window.addEventListener('pointercancel', endTrack);
+  };
+
+  attachHorizontalDrag(document.getElementById('compactBar'), null, () => { didDragCompact = true; });
+  attachHorizontalDrag(document.querySelector('.top-nav'), 'button, input, select, a', null);
+
+  // Double-click empty space in top bar to snap back to top-center
+  document.querySelector('.top-nav')?.addEventListener('dblclick', (ev) => {
+    if (ev.target.closest('button, input, select, a')) return;
+    window.NativeIsland?.setNotchXRatio?.(0.5).catch(() => {});
+    localStorage.setItem('notch_pos_x_ratio', '0.5');
+    showToast('Centered at top of screen');
+  });
+
+  // Click compact pill to expand immediately (ignored if user just dragged it)
   document.getElementById('compactBar').addEventListener('click', () => {
+    if (didDragCompact) { didDragCompact = false; return; }
     island.classList.add('expanded');
     island.classList.remove('toast-peek');
     updateAdaptiveWidth();
@@ -2423,6 +2467,14 @@
       idleHideSec = cfg.idleHideSec;
       localStorage.setItem('notch_idle_hide_sec', String(idleHideSec));
       revealFromIdle();
+    }
+    if (typeof cfg.posXRatio === 'number' && Number.isFinite(cfg.posXRatio)) {
+      const clamped = Math.max(0, Math.min(1, cfg.posXRatio));
+      if (applyNotchConfig._lastPosX !== clamped) {
+        applyNotchConfig._lastPosX = clamped;
+        localStorage.setItem('notch_pos_x_ratio', String(clamped));
+        window.NativeIsland?.setNotchXRatio?.(clamped).catch(() => {});
+      }
     }
     if (Array.isArray(cfg.modules)) {
       const tabBar = document.getElementById('tabBar');

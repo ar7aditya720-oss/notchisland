@@ -45,6 +45,7 @@
   - **Notification Peek:** Widens temporarily (`304×36px`) to display alerts without forcing the full panel open.
   - **Expanded Modules:** Resizes smoothly per tab — `weather` (`368px`), `bt` (`372px`), `notes` (`376px`), `notices` (`382px`), `media` (`396px`, or `414px` with Lyrics open), `clip` (`404px`), `github` (`408px`), `sites`/`sys` (`416px`), `shelf` (`468px`).
 - **Auto-Hide Upward (Peek Strip):** Configurable **`0–60s` slider** (`0` = Never) plus quick preset chips (**Never**, **1s**, **2s**, **3s**, **5s**, **10s**, **30s**). Touching the top edge or peek strip smoothly reveals the notch.
+- **Drag Left ↔ Right Positioning:** Drag the notch bar horizontally from either the compact pill or the empty space in the expanded top bar (smooth native Win32 dragging, zero jitter). Position persists across launches, double-clicking the top bar snaps back to center, and a **Horizontal Position** slider (**Left / Center / Right**) is also available in Control Center.
 - **Smart Click-Through & DPI Scaling:** OS-level cursor watcher (`GetCursorPos` + `set_ignore_cursor_events`) derives the true CSS-to-physical scale from actual window size vs. `innerWidth`/`innerHeight`, preventing right-edge buttons (`⚙`, `📌`, `—`, `Next`, `Stop`) from ever becoming click-through under Windows display scaling or WebView2 zoom. Automatically re-centers on resolution/DPI changes.
 
 ### 2. Advanced Music Player & Interactive Audio Waveform
@@ -137,7 +138,7 @@ notch-island/
 - **Media:** `get_media_info`, `media_control`, `seek_media`, `open_media_app`
 - **Audio & System:** `get_system_stats`, `get_audio_state`, `set_master_volume`, `toggle_mic_mute`
 - **Bluetooth & Clipboard:** `list_bluetooth_devices`, `toggle_bluetooth_radio`, `set_clipboard_text`, `get_clipboard_text`
-- **Window & Sync:** `update_pill_rect`, `set_interaction_lock`, `set_hover_delay`, `open_settings_window`, `broadcast_config`, `hide_to_tray`, `open_external_url`
+- **Window & Sync:** `update_pill_rect`, `set_notch_x_ratio`, `start_notch_drag`, `set_interaction_lock`, `set_hover_delay`, `open_settings_window`, `broadcast_config`, `hide_to_tray`, `open_external_url`
 - **Startup (Windows Registry `HKCU\...\Run`):** `get_startup_enabled`, `set_startup_enabled`
 - **LAN Phone Drop (Ports `8787–8796`):** `get_lan_info`, `set_pair_ip`, `regenerate_pair_token`, `get_shared_files`, `share_file_over_lan`, `remove_shared_file`, `open_shared_file`, `reveal_shared_file`, `open_downloads_folder`
 - **Diagnostics:** `client_log` (writes to `%TEMP%\notch-island.log`)

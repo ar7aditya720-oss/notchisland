@@ -41,15 +41,16 @@ use windows::{
         PROCESS_QUERY_LIMITED_INFORMATION,
     },
     Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+        GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_LBUTTON,
         VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP,
     },
     Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetCursorPos,
         GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
         SetForegroundWindow, SetWindowPos, ShowWindow, ASFW_ANY, HWND_NOTOPMOST, HWND_TOPMOST,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WM_APPCOMMAND,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+        WM_APPCOMMAND,
     },
 };
 
@@ -150,6 +151,8 @@ struct AppState {
     lan: Arc<Mutex<LanState>>,
     pill_rect: Arc<Mutex<(f64, f64, f64, f64)>>,
     viewport_size: Arc<Mutex<(f64, f64)>>,
+    notch_x_ratio: Arc<AtomicU64>,
+    is_dragging_x: Arc<AtomicBool>,
     interaction_lock: Arc<AtomicBool>,
     hover_delay_ms: Arc<AtomicU64>,
     is_expanded_hint: Arc<AtomicBool>,
@@ -1579,6 +1582,143 @@ fn update_pill_rect(
     }
 }
 
+fn load_ratio(atom: &AtomicU64) -> f64 {
+    let r = f64::from_bits(atom.load(Ordering::Relaxed));
+    if r.is_finite() {
+        r.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+fn compute_notch_x(mpos_x: i32, mon_w: i32, win_w: i32, ratio: f64) -> i32 {
+    let max_offset = (mon_w - win_w).max(0) as f64;
+    mpos_x + (max_offset * ratio.clamp(0.0, 1.0)).round() as i32
+}
+
+#[tauri::command]
+fn set_notch_x_ratio(
+    ratio: f64,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<f64, String> {
+    let clamped = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    state
+        .notch_x_ratio
+        .store(clamped.to_bits(), Ordering::Relaxed);
+    if let Some(win) = app.get_webview_window("main") {
+        if let Ok(Some(monitor)) = win.primary_monitor() {
+            let msize = monitor.size();
+            let mpos = monitor.position();
+            let win_w = win.outer_size().map(|s| s.width as i32).unwrap_or(540);
+            let target_x = compute_notch_x(mpos.x, msize.width as i32, win_w, clamped);
+            let _ = win.set_position(PhysicalPosition::new(target_x, mpos.y));
+        }
+    }
+    let _ = app.emit("notch:position-changed", clamped);
+    Ok(clamped)
+}
+
+#[tauri::command]
+fn start_notch_drag(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if state
+            .is_dragging_x
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let Some(win) = app.get_webview_window("main") else {
+            state.is_dragging_x.store(false, Ordering::Relaxed);
+            return Err("Main window not found".into());
+        };
+        let drag_flag = state.is_dragging_x.clone();
+        let ratio_atom = state.notch_x_ratio.clone();
+        let lock_flag = state.interaction_lock.clone();
+        let app_handle = app.clone();
+
+        std::thread::spawn(move || {
+            lock_flag.store(true, Ordering::Relaxed);
+            let Ok(raw_hwnd) = win.hwnd() else {
+                lock_flag.store(false, Ordering::Relaxed);
+                drag_flag.store(false, Ordering::Relaxed);
+                return;
+            };
+            let hwnd = HWND(raw_hwnd.0);
+            let (mpos_x, mpos_y, mon_w) = win
+                .primary_monitor()
+                .ok()
+                .flatten()
+                .map(|m| {
+                    (
+                        m.position().x,
+                        m.position().y,
+                        m.size().width as i32,
+                    )
+                })
+                .unwrap_or((0, 0, 1920));
+            let win_w = win.outer_size().map(|s| s.width as i32).unwrap_or(540);
+            let start_win_x = win.outer_position().map(|p| p.x).unwrap_or(mpos_x);
+            let mut start_pt = POINT::default();
+            if unsafe { GetCursorPos(&mut start_pt) }.is_err() {
+                lock_flag.store(false, Ordering::Relaxed);
+                drag_flag.store(false, Ordering::Relaxed);
+                return;
+            }
+            let min_x = mpos_x;
+            let max_x = mpos_x + (mon_w - win_w).max(0);
+            let mut last_ratio = load_ratio(&ratio_atom);
+            let mut last_x = start_win_x;
+
+            loop {
+                let lbtn_down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+                if !lbtn_down {
+                    break;
+                }
+                let mut cur_pt = POINT::default();
+                if unsafe { GetCursorPos(&mut cur_pt) }.is_ok() {
+                    let dx = cur_pt.x - start_pt.x;
+                    let next_x = (start_win_x + dx).clamp(min_x, max_x);
+                    if next_x != last_x {
+                        last_x = next_x;
+                        let span = (max_x - min_x).max(1) as f64;
+                        last_ratio = ((next_x - min_x) as f64 / span).clamp(0.0, 1.0);
+                        ratio_atom.store(last_ratio.to_bits(), Ordering::Relaxed);
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                next_x,
+                                mpos_y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+
+            let _ = app_handle.emit("notch:position-changed", last_ratio);
+            lock_flag.store(false, Ordering::Relaxed);
+            drag_flag.store(false, Ordering::Relaxed);
+        });
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state);
+        Err("Windows only".into())
+    }
+}
+
 #[tauri::command]
 fn set_interaction_lock(locked: bool, state: State<'_, AppState>) {
     state.interaction_lock.store(locked, Ordering::Relaxed);
@@ -2426,6 +2566,10 @@ pub fn run() {
     let pill_rect_watcher = pill_rect.clone();
     let viewport_size = Arc::new(Mutex::new((540.0, 510.0)));
     let viewport_size_watcher = viewport_size.clone();
+    let notch_x_ratio = Arc::new(AtomicU64::new(0.5f64.to_bits()));
+    let notch_x_ratio_watcher = notch_x_ratio.clone();
+    let is_dragging_x = Arc::new(AtomicBool::new(false));
+    let is_dragging_x_watcher = is_dragging_x.clone();
     let interaction_lock = Arc::new(AtomicBool::new(false));
     let lock_watcher = interaction_lock.clone();
     let hover_delay_ms = Arc::new(AtomicU64::new(750));
@@ -2454,6 +2598,8 @@ pub fn run() {
             lan: lan_state,
             pill_rect,
             viewport_size,
+            notch_x_ratio,
+            is_dragging_x,
             interaction_lock,
             hover_delay_ms,
             is_expanded_hint,
@@ -2510,12 +2656,17 @@ pub fn run() {
                                 cached_pos = win_clone.outer_position().unwrap_or(cached_pos);
                                 cached_size = win_clone.outer_size().unwrap_or(cached_size);
                             }
-                            if tick % 100 == 0 {
+                            if tick % 100 == 0 && !is_dragging_x_watcher.load(Ordering::Relaxed) {
                                 if let Ok(Some(monitor)) = win_clone.primary_monitor() {
                                     let msize = monitor.size();
                                     let mpos = monitor.position();
-                                    let expected_x =
-                                        mpos.x + ((msize.width as i32) - cached_size.width as i32) / 2;
+                                    let ratio = load_ratio(&notch_x_ratio_watcher);
+                                    let expected_x = compute_notch_x(
+                                        mpos.x,
+                                        msize.width as i32,
+                                        cached_size.width as i32,
+                                        ratio,
+                                    );
                                     if (cached_pos.x - expected_x).abs() > 4
                                         || (cached_pos.y - mpos.y).abs() > 4
                                     {
@@ -2700,6 +2851,8 @@ pub fn run() {
             set_clipboard_text,
             get_clipboard_text,
             update_pill_rect,
+            set_notch_x_ratio,
+            start_notch_drag,
             set_interaction_lock,
             set_hover_delay,
             open_external_url,

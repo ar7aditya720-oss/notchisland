@@ -279,6 +279,18 @@
             <button type="button" class="seg-btn" data-sec="30">30s</button>
           </div>
         </div>
+        <div class="ctrl-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <div>Horizontal Position (Left ↔ Right)<small>Drag the notch bar directly on screen, or slide here</small></div>
+            <span class="val-chip" id="posXVal" style="width:auto;min-width:58px;color:var(--text);font-weight:600;">Center</span>
+          </div>
+          <input type="range" id="posXRange" min="0" max="100" step="1" value="50" style="max-width:none;width:100%;" />
+          <div class="seg-group" id="posXPresets" style="align-self:flex-start;">
+            <button type="button" class="seg-btn" data-pos="0">Left</button>
+            <button type="button" class="seg-btn active" data-pos="50">Center</button>
+            <button type="button" class="seg-btn" data-pos="100">Right</button>
+          </div>
+        </div>
         <div class="ctrl-row">
           <span>Auto-Hide Hover Delay</span>
           <select class="btn" id="delaySelect">
@@ -372,6 +384,7 @@
     lyricsEnabled: true,
     delayMs: 750,
     idleHideSec: 10,
+    posXRatio: 0.5,
     githubUsername: 'ar7aditya720-oss',
     weatherCity: 'Ranchi, Jharkhand',
     modules: DEFAULT_MODULES.map(m => ({ ...m })),
@@ -397,6 +410,10 @@
         });
         cfg.modules = merged;
       }
+    }
+    const savedPos = localStorage.getItem('notch_pos_x_ratio');
+    if (savedPos !== null && Number.isFinite(Number(savedPos))) {
+      cfg.posXRatio = Math.max(0, Math.min(1, Number(savedPos)));
     }
   } catch (_) {}
 
@@ -562,6 +579,12 @@
     document.querySelectorAll('#idleHidePresets .seg-btn').forEach(b =>
       b.classList.toggle('active', Number(b.dataset.sec) === hideSec)
     );
+    const posPct = Math.round(Math.max(0, Math.min(1, Number(cfg.posXRatio ?? 0.5))) * 100);
+    document.getElementById('posXRange').value = String(posPct);
+    document.getElementById('posXVal').textContent = posPct === 0 ? 'Left' : posPct === 50 ? 'Center' : posPct === 100 ? 'Right' : `${posPct}%`;
+    document.querySelectorAll('#posXPresets .seg-btn').forEach(b =>
+      b.classList.toggle('active', Math.abs(Number(b.dataset.pos) - posPct) <= 1)
+    );
     document.getElementById('cityInput').value = cfg.weatherCity || '';
     document.getElementById('githubInput').value = cfg.githubUsername || '';
     document.getElementById('showArtToggle').checked = cfg.showAlbumArt !== false;
@@ -591,6 +614,27 @@
       pushConfig();
     };
   });
+  const applyPosPct = (pct) => {
+    const ratio = Math.max(0, Math.min(1, Number(pct) / 100));
+    cfg.posXRatio = ratio;
+    localStorage.setItem('notch_pos_x_ratio', String(ratio));
+    syncInputs();
+    if (window.__TAURI__?.core?.invoke) {
+      window.__TAURI__.core.invoke('set_notch_x_ratio', { ratio }).catch(() => {});
+    }
+    pushConfig();
+  };
+  document.getElementById('posXRange').oninput = (e) => applyPosPct(e.target.value);
+  document.querySelectorAll('#posXPresets .seg-btn').forEach(btn => {
+    btn.onclick = () => applyPosPct(btn.dataset.pos);
+  });
+  window.__TAURI__?.event?.listen('notch:position-changed', ({ payload: ratio }) => {
+    if (typeof ratio === 'number' && Number.isFinite(ratio)) {
+      cfg.posXRatio = Math.max(0, Math.min(1, ratio));
+      localStorage.setItem('notch_pos_x_ratio', String(cfg.posXRatio));
+      syncInputs();
+    }
+  }).catch(() => {});
   document.getElementById('cityInput').oninput = (e) => { cfg.weatherCity = e.target.value; pushConfig(); };
   document.getElementById('githubInput').oninput = (e) => { cfg.githubUsername = e.target.value.trim().replace(/^@/, ''); pushConfig(); };
   document.getElementById('showArtToggle').onchange = (e) => { cfg.showAlbumArt = e.target.checked; pushConfig(); };
