@@ -23,6 +23,7 @@ use windows::{
     Devices::Bluetooth::BluetoothDevice,
     Devices::Enumeration::DeviceInformation,
     Devices::Radios::{Radio, RadioKind, RadioState},
+    Foundation::AsyncStatus,
     Media::Control::{
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
@@ -47,10 +48,10 @@ use windows::{
     },
     Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetCursorPos,
-        GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
-        SetForegroundWindow, SetWindowPos, ShowWindow, ASFW_ANY, HWND_NOTOPMOST, HWND_TOPMOST,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
-        WM_APPCOMMAND,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ASFW_ANY, HWND_NOTOPMOST,
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_RESTORE, SW_SHOW, WM_APPCOMMAND,
     },
 };
 
@@ -148,6 +149,7 @@ struct LanState {
 struct AppState {
     sys: Arc<Mutex<sysinfo::System>>,
     media_cache: Arc<Mutex<MediaCache>>,
+    smtc: Arc<SmtcClient>,
     lan: Arc<Mutex<LanState>>,
     pill_rect: Arc<Mutex<(f64, f64, f64, f64)>>,
     viewport_size: Arc<Mutex<(f64, f64)>>,
@@ -177,6 +179,13 @@ struct MediaInfo {
     source_app: String,
     sampled_at_ms: u64,
     thumbnail_b64: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+struct MediaRefreshResult {
+    media: Option<MediaInfo>,
+    status: String,  // "ok" | "empty" | "fallback" | "error"
+    message: String,
 }
 
 #[derive(Serialize)]
@@ -580,197 +589,1162 @@ fn send_media_vk(vk: VIRTUAL_KEY) -> Result<(), String> {
     Ok(())
 }
 
-// ---------- 1. WINDOWS MEDIA (SMTC) WITH THUMBNAIL CACHE ----------
-#[tauri::command]
-async fn get_media_info(state: State<'_, AppState>) -> Result<MediaInfo, String> {
-    let cache = state.media_cache.clone();
-    tauri::async_runtime::spawn_blocking(move || get_media_info_blocking(&cache))
-        .await
-        .map_err(|e| e.to_string())?
+// ---------- 1. WINDOWS MEDIA (SMTC) WITH CACHED WORKER, AUTO-RETRY & FALLBACK ----------
+const NO_MEDIA_SESSION_ERR: &str = "No active media session";
+
+fn is_no_session_error(err: &str) -> bool {
+    err.eq_ignore_ascii_case(NO_MEDIA_SESSION_ERR)
 }
 
-fn get_media_info_blocking(cache_arc: &Arc<Mutex<MediaCache>>) -> Result<MediaInfo, String> {
-    #[cfg(windows)]
-    {
-        init_mta();
-        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-            .map_err(|e| e.to_string())?
-            .get()
-            .map_err(|e| e.to_string())?;
+fn is_recoverable_smtc_error(err: &str) -> bool {
+    let l = err.to_lowercase();
+    l.contains("0x80010002")
+        || l.contains("0x80010001")
+        || l.contains("0x80010108")
+        || l.contains("0x8001010e")
+        || l.contains("0x800706ba")
+        || l.contains("0x800706be")
+        || l.contains("0x800706b5")
+        || l.contains("0x80004005")
+        || l.contains("message filter")
+        || l.contains("canceled")
+        || l.contains("timed out")
+        || l.contains("disconnected")
+        || l.contains("rpc server")
+        || l.contains("unavailable")
+        || l.contains("worker channel closed")
+}
 
-        let session = match get_best_media_session(&manager) {
-            Ok(s) => s,
-            Err(err) => {
-                if let Ok(mut c) = cache_arc.lock() {
-                    c.key.clear();
-                    c.thumbnail_b64 = None;
-                    c.thumb_hash = 0;
-                    c.prev_thumb_hash = 0;
-                    c.key_changed_at = None;
-                }
-                return Err(err);
+fn clear_media_cache(cache_arc: &Arc<Mutex<MediaCache>>) {
+    if let Ok(mut c) = cache_arc.lock() {
+        c.key.clear();
+        c.thumbnail_b64 = None;
+        c.thumb_hash = 0;
+        c.prev_thumb_hash = 0;
+        c.key_changed_at = None;
+    }
+}
+
+#[cfg(windows)]
+fn await_winrt_op<T: windows::core::RuntimeType>(
+    op: windows::Foundation::IAsyncOperation<T>,
+    timeout_ms: u64,
+) -> Result<T, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        match op.Status() {
+            Ok(AsyncStatus::Completed) => {
+                return op.GetResults().map_err(|e| e.to_string());
             }
-        };
+            Ok(AsyncStatus::Canceled) => {
+                return Err("WinRT async operation canceled".into());
+            }
+            Ok(AsyncStatus::Error) => {
+                let code = op
+                    .ErrorCode()
+                    .map(|hr| format!("{:?} (0x{:08X})", hr.message(), hr.0 as u32))
+                    .unwrap_or_else(|e| e.to_string());
+                return Err(code);
+            }
+            Ok(AsyncStatus::Started) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = op.Cancel();
+                    return Err(format!("timed out after {timeout_ms}ms"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+            Err(e) => return Err(e.to_string()),
+            _ => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = op.Cancel();
+                    return Err(format!("timed out after {timeout_ms}ms"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+        }
+    }
+}
 
-        let aumid = session
-            .SourceAppUserModelId()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-
-        let props = session
-            .TryGetMediaPropertiesAsync()
-            .map_err(|e| e.to_string())?
-            .get()
+#[cfg(windows)]
+fn ensure_smtc_manager(
+    mgr_slot: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
+    force_reset: bool,
+) -> Result<&GlobalSystemMediaTransportControlsSessionManager, String> {
+    if force_reset {
+        *mgr_slot = None;
+    }
+    if mgr_slot.is_none() {
+        let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .map_err(|e| e.to_string())?;
+        let mgr = await_winrt_op(op, 2200)?;
+        *mgr_slot = Some(mgr);
+    }
+    Ok(mgr_slot.as_ref().unwrap())
+}
 
-        let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
-        let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
-        let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
-        let playback = session.GetPlaybackInfo().map_err(|e| e.to_string())?;
-        let is_playing = playback.PlaybackStatus().map_err(|e| e.to_string())?
-            == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-        let can_seek = playback
-            .Controls()
-            .ok()
-            .and_then(|c| c.IsPlaybackPositionEnabled().ok())
-            .unwrap_or(false);
+#[cfg(windows)]
+fn read_media_from_manager(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+    cache_arc: &Arc<Mutex<MediaCache>>,
+) -> Result<MediaInfo, String> {
+    let session = match get_best_media_session(manager) {
+        Ok(s) => s,
+        Err(err) => {
+            clear_media_cache(cache_arc);
+            return Err(err);
+        }
+    };
 
-        let timeline = session.GetTimelineProperties().map_err(|e| e.to_string())?;
-        let start_sec = timeline
-            .StartTime()
-            .map(|t| t.Duration as f64 / 10_000_000.0)
-            .unwrap_or(0.0);
-        let raw_pos = timeline
-            .Position()
-            .map(|t| t.Duration as f64 / 10_000_000.0)
-            .unwrap_or(0.0);
-        let raw_end = timeline
-            .EndTime()
-            .map(|t| t.Duration as f64 / 10_000_000.0)
-            .unwrap_or(0.0);
-        let dur = (raw_end - start_sec).max(0.0);
-        let mut pos = (raw_pos - start_sec).max(0.0);
+    let aumid = session
+        .SourceAppUserModelId()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
 
-        let sampled_at_ms = now_millis();
-        if is_playing && dur > 0.0 {
-            if let Ok(last_upd) = timeline.LastUpdatedTime() {
-                const WIN_EPOCH_OFFSET_100NS: i64 = 116_444_736_000_000_000;
-                if last_upd.UniversalTime > WIN_EPOCH_OFFSET_100NS {
-                    let upd_ms = ((last_upd.UniversalTime - WIN_EPOCH_OFFSET_100NS) / 10_000) as u64;
-                    if sampled_at_ms > upd_ms {
-                        let elapsed = (sampled_at_ms - upd_ms) as f64 / 1000.0;
-                        if elapsed <= 1800.0 {
-                            pos = (pos + elapsed).min(dur);
-                        }
+    let props_op = session
+        .TryGetMediaPropertiesAsync()
+        .map_err(|e| e.to_string())?;
+    let props = await_winrt_op(props_op, 1800)?;
+
+    let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
+    let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+    let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+    let playback = session.GetPlaybackInfo().map_err(|e| e.to_string())?;
+    let is_playing = playback.PlaybackStatus().map_err(|e| e.to_string())?
+        == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    let can_seek = playback
+        .Controls()
+        .ok()
+        .and_then(|c| c.IsPlaybackPositionEnabled().ok())
+        .unwrap_or(false);
+
+    let timeline = session.GetTimelineProperties().map_err(|e| e.to_string())?;
+    let start_sec = timeline
+        .StartTime()
+        .map(|t| t.Duration as f64 / 10_000_000.0)
+        .unwrap_or(0.0);
+    let raw_pos = timeline
+        .Position()
+        .map(|t| t.Duration as f64 / 10_000_000.0)
+        .unwrap_or(0.0);
+    let raw_end = timeline
+        .EndTime()
+        .map(|t| t.Duration as f64 / 10_000_000.0)
+        .unwrap_or(0.0);
+    let dur = (raw_end - start_sec).max(0.0);
+    let mut pos = (raw_pos - start_sec).max(0.0);
+
+    let sampled_at_ms = now_millis();
+    if is_playing && dur > 0.0 {
+        if let Ok(last_upd) = timeline.LastUpdatedTime() {
+            const WIN_EPOCH_OFFSET_100NS: i64 = 116_444_736_000_000_000;
+            if last_upd.UniversalTime > WIN_EPOCH_OFFSET_100NS {
+                let upd_ms = ((last_upd.UniversalTime - WIN_EPOCH_OFFSET_100NS) / 10_000) as u64;
+                if sampled_at_ms > upd_ms {
+                    let elapsed = (sampled_at_ms - upd_ms) as f64 / 1000.0;
+                    if elapsed <= 1800.0 {
+                        pos = (pos + elapsed).min(dur);
                     }
                 }
             }
         }
-        if dur > 0.0 {
-            pos = pos.clamp(0.0, dur);
-        }
+    }
+    if dur > 0.0 {
+        pos = pos.clamp(0.0, dur);
+    }
 
-        let key = format!("{}||{}||{}", aumid, title, artist);
-        let (cached_thumb, should_refetch) = cache_arc
-            .lock()
-            .ok()
-            .map(|mut c| {
-                if c.key != key || key.is_empty() {
-                    // Track changed: remember the previous track's banner hash so we detect stale art
-                    c.prev_thumb_hash = c.thumb_hash;
-                    c.thumb_hash = 0;
-                    c.thumbnail_b64 = None;
-                    c.key = key.clone();
-                    c.key_changed_at = Some(std::time::Instant::now());
-                    (None, true)
+    let key = format!("{}||{}||{}", aumid, title, artist);
+    let (cached_thumb, should_refetch) = cache_arc
+        .lock()
+        .ok()
+        .map(|mut c| {
+            if c.key != key || key.is_empty() {
+                c.prev_thumb_hash = c.thumb_hash;
+                c.thumb_hash = 0;
+                c.thumbnail_b64 = None;
+                c.key = key.clone();
+                c.key_changed_at = Some(std::time::Instant::now());
+                (None, true)
+            } else {
+                let settling = c
+                    .key_changed_at
+                    .map(|t| t.elapsed().as_millis() < 3500)
+                    .unwrap_or(false);
+                let stale_art =
+                    settling && c.prev_thumb_hash != 0 && c.thumb_hash == c.prev_thumb_hash;
+                if c.thumbnail_b64.is_none() || stale_art {
+                    (c.thumbnail_b64.clone(), true)
                 } else {
-                    let settling = c
-                        .key_changed_at
-                        .map(|t| t.elapsed().as_millis() < 3500)
-                        .unwrap_or(false);
-                    // Never lock in a missing thumbnail or a stale previous-track banner while settling
-                    let stale_art = settling
-                        && c.prev_thumb_hash != 0
-                        && c.thumb_hash == c.prev_thumb_hash;
-                    if c.thumbnail_b64.is_none() || stale_art {
-                        (c.thumbnail_b64.clone(), true)
-                    } else {
-                        (c.thumbnail_b64.clone(), false)
-                    }
+                    (c.thumbnail_b64.clone(), false)
                 }
-            })
-            .unwrap_or((None, true));
+            }
+        })
+        .unwrap_or((None, true));
 
-        let thumbnail_b64 = if !should_refetch {
-            cached_thumb
-        } else {
-            let mut thumb_out = None;
-            let mut new_hash = 0u64;
-            if let Ok(thumb_ref) = props.Thumbnail() {
-                if let Ok(stream) = thumb_ref.OpenReadAsync().and_then(|op| op.get()) {
-                    let size = stream.Size().unwrap_or(0) as u32;
-                    if size > 0 && size < 6_000_000 {
-                        if let Ok(reader) = DataReader::CreateDataReader(&stream) {
-                            if reader.LoadAsync(size).and_then(|op| op.get()).is_ok() {
-                                let mut buf = vec![0u8; size as usize];
-                                if reader.ReadBytes(&mut buf).is_ok() {
-                                    new_hash = fnv1a_hash(&buf);
-                                    let mime = detect_image_mime(&buf);
-                                    thumb_out = Some(format!(
-                                        "data:{};base64,{}",
-                                        mime,
-                                        B64.encode(&buf)
-                                    ));
-                                }
+    let thumbnail_b64 = if !should_refetch {
+        cached_thumb
+    } else {
+        let mut thumb_out = None;
+        let mut new_hash = 0u64;
+        if let Ok(thumb_ref) = props.Thumbnail() {
+            if let Ok(stream) = thumb_ref
+                .OpenReadAsync()
+                .map_err(|e| e.to_string())
+                .and_then(|op| await_winrt_op(op, 1200))
+            {
+                let size = stream.Size().unwrap_or(0) as u32;
+                if size > 0 && size < 6_000_000 {
+                    if let Ok(reader) = DataReader::CreateDataReader(&stream) {
+                        if reader.LoadAsync(size).and_then(|op| op.get()).is_ok() {
+                            let mut buf = vec![0u8; size as usize];
+                            if reader.ReadBytes(&mut buf).is_ok() {
+                                new_hash = fnv1a_hash(&buf);
+                                let mime = detect_image_mime(&buf);
+                                thumb_out =
+                                    Some(format!("data:{};base64,{}", mime, B64.encode(&buf)));
                             }
                         }
                     }
                 }
             }
-            if let Ok(mut c) = cache_arc.lock() {
-                if c.key == key {
-                    if let Some(ref img) = thumb_out {
-                        c.thumbnail_b64 = Some(img.clone());
-                        c.thumb_hash = new_hash;
-                    }
+        }
+        if let Ok(mut c) = cache_arc.lock() {
+            if c.key == key {
+                if let Some(ref img) = thumb_out {
+                    c.thumbnail_b64 = Some(img.clone());
+                    c.thumb_hash = new_hash;
                 }
             }
-            thumb_out.or(cached_thumb)
-        };
+        }
+        thumb_out.or(cached_thumb)
+    };
 
-        Ok(MediaInfo {
-            title,
-            artist,
-            album,
-            is_playing,
-            position_sec: pos,
-            duration_sec: dur,
-            can_seek,
-            source_app: aumid,
-            sampled_at_ms,
-            thumbnail_b64,
-        })
+    Ok(MediaInfo {
+        title,
+        artist,
+        album,
+        is_playing,
+        position_sec: pos,
+        duration_sec: dur,
+        can_seek,
+        source_app: aumid,
+        sampled_at_ms,
+        thumbnail_b64,
+    })
+}
+
+#[cfg(windows)]
+fn read_media_with_retry(
+    mgr_slot: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
+    cache_arc: &Arc<Mutex<MediaCache>>,
+    force_reset: bool,
+    retries: u8,
+) -> Result<MediaInfo, String> {
+    let mut last_err = String::new();
+    for attempt in 0..=retries {
+        let do_reset = force_reset && attempt == 0 || attempt > 0;
+        let mgr = match ensure_smtc_manager(mgr_slot, do_reset) {
+            Ok(m) => m,
+            Err(e) => {
+                *mgr_slot = None;
+                last_err = e;
+                if is_recoverable_smtc_error(&last_err) && attempt < retries {
+                    std::thread::sleep(std::time::Duration::from_millis(160));
+                    continue;
+                }
+                return Err(last_err);
+            }
+        };
+        match read_media_from_manager(mgr, cache_arc) {
+            Ok(info) => return Ok(info),
+            Err(e) if is_no_session_error(&e) => return Err(e),
+            Err(e) => {
+                last_err = e;
+                *mgr_slot = None;
+                if is_recoverable_smtc_error(&last_err) && attempt < retries {
+                    std::thread::sleep(std::time::Duration::from_millis(160));
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = cache_arc;
-        Err("Windows only".into())
+    Err(last_err)
+}
+
+#[cfg(windows)]
+struct FallbackMediaSearch {
+    found: Option<(String, String, String)>, // (exe_name, title, artist)
+}
+
+#[cfg(windows)]
+fn strip_leading_unread_count(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.starts_with(b"(") {
+        if let Some(close) = s.find(") ") {
+            if s[1..close].chars().all(|c| c.is_ascii_digit()) {
+                return &s[close + 2..];
+            }
+        }
+    }
+    s
+}
+
+#[cfg(windows)]
+fn parse_fallback_window_title(exe: &str, raw_title: &str) -> Option<(String, String)> {
+    let title = raw_title.trim();
+    if title.is_empty() {
+        return None;
+    }
+
+    if exe == "spotify.exe" {
+        let lower = title.to_lowercase();
+        if lower == "spotify" || lower == "spotify free" || lower == "spotify premium" {
+            return None;
+        }
+        if let Some((artist, song)) = title.split_once(" - ") {
+            let a = artist.trim();
+            let t = song.trim();
+            if !a.is_empty() && !t.is_empty() {
+                return Some((t.to_string(), a.to_string()));
+            }
+        }
+        return None;
+    }
+
+    if exe == "vlc.exe" {
+        if let Some(stripped) = title.strip_suffix(" - VLC media player") {
+            let t = stripped.trim();
+            if !t.is_empty() {
+                return Some((t.to_string(), "VLC Media Player".to_string()));
+            }
+        }
+        return None;
+    }
+
+    let browser_suffixes = [
+        " - Brave",
+        " - Google Chrome",
+        " - Microsoft\u{200b} Edge",
+        " - Microsoft Edge",
+        " - Mozilla Firefox",
+        " - Opera",
+        " - Vivaldi",
+    ];
+    let mut tab_title = title;
+    let mut matched_browser = false;
+    for suf in browser_suffixes {
+        if let Some(s) = tab_title.strip_suffix(suf) {
+            tab_title = s.trim();
+            matched_browser = true;
+            break;
+        }
+    }
+    if !matched_browser {
+        return None;
+    }
+    let clean = strip_leading_unread_count(tab_title).trim();
+
+    if let Some(s) = clean.strip_suffix(" - YouTube Music") {
+        let t = s.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("YouTube Music") {
+            return Some((t.to_string(), "YouTube Music".to_string()));
+        }
+    }
+    if let Some(s) = clean.strip_suffix(" - YouTube") {
+        let t = s.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("YouTube") {
+            return Some((t.to_string(), "YouTube".to_string()));
+        }
+    }
+    if let Some(s) = clean.strip_suffix(" - Spotify") {
+        let t = s.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("Spotify") {
+            return Some((t.to_string(), "Spotify Web".to_string()));
+        }
+    }
+    if let Some((song, artist)) = clean.split_once(" • ") {
+        let t = song.trim();
+        let a = artist.trim();
+        if !t.is_empty() && !a.is_empty() {
+            return Some((t.to_string(), a.to_string()));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn enum_fallback_media_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 || len > 512 {
+        return BOOL(1);
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return BOOL(1);
+    }
+    let mut exe_name = String::new();
+    if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_handle);
+        if ok && size > 0 {
+            let full = String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
+            exe_name = Path::new(&full)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+        }
+    }
+    if !matches!(
+        exe_name.as_str(),
+        "spotify.exe" | "vlc.exe" | "brave.exe" | "chrome.exe" | "msedge.exe" | "firefox.exe" | "opera.exe" | "vivaldi.exe"
+    ) {
+        return BOOL(1);
+    }
+
+    let mut tbuf = vec![0u16; (len + 1) as usize];
+    let got = GetWindowTextW(hwnd, &mut tbuf);
+    if got <= 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&tbuf[..got as usize]);
+    if let Some((song, artist)) = parse_fallback_window_title(&exe_name, &title) {
+        let search = &mut *(lparam.0 as *mut FallbackMediaSearch);
+        // Prefer dedicated players (Spotify/VLC) over browser tabs
+        let is_dedicated = exe_name == "spotify.exe" || exe_name == "vlc.exe";
+        if search.found.is_none() || is_dedicated {
+            search.found = Some((exe_name, song, artist));
+            if is_dedicated {
+                return BOOL(0);
+            }
+        }
+    }
+    BOOL(1)
+}
+
+#[cfg(windows)]
+fn detect_media_from_windows() -> Option<MediaInfo> {
+    let mut search = FallbackMediaSearch { found: None };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_fallback_media_proc),
+            LPARAM(&mut search as *mut FallbackMediaSearch as isize),
+        );
+    }
+    search.found.map(|(exe, title, artist)| MediaInfo {
+        title,
+        artist,
+        album: String::new(),
+        is_playing: true,
+        position_sec: 0.0,
+        duration_sec: 0.0,
+        can_seek: false,
+        source_app: format!("fallback:{exe}"),
+        sampled_at_ms: now_millis(),
+        thumbnail_b64: None,
+    })
+}
+
+#[cfg(not(windows))]
+fn detect_media_from_windows() -> Option<MediaInfo> {
+    None
+}
+
+struct SmtcActionOutcome {
+    fresh: Option<MediaInfo>,
+    aumid: String,
+    before_title: String,
+    is_next_enabled: Option<bool>,
+    is_prev_enabled: Option<bool>,
+    handled: bool,
+    used_appcmd: bool,
+    used_vk: bool,
+    smtc_error: Option<String>,
+}
+
+enum SmtcJob {
+    GetMedia {
+        cache: Arc<Mutex<MediaCache>>,
+        force_reset: bool,
+        retries: u8,
+        reply: std::sync::mpsc::Sender<Result<MediaInfo, String>>,
+    },
+    Action {
+        action: String,
+        fallback_aumid: String,
+        cache: Arc<Mutex<MediaCache>>,
+        reply: std::sync::mpsc::Sender<Result<SmtcActionOutcome, String>>,
+    },
+    Seek {
+        position_sec: f64,
+        cache: Arc<Mutex<MediaCache>>,
+        reply: std::sync::mpsc::Sender<Result<Option<MediaInfo>, String>>,
+    },
+    GetAumid {
+        reply: std::sync::mpsc::Sender<Result<String, String>>,
+    },
+}
+
+struct SmtcInner {
+    tx: Option<std::sync::mpsc::Sender<SmtcJob>>,
+    gen: u64,
+    last_spawn: Option<std::time::Instant>,
+    last_err_msg: String,
+    last_err_log_sec: u64,
+    last_fallback_exe: String,
+}
+
+struct SmtcClient {
+    inner: Mutex<SmtcInner>,
+}
+
+impl SmtcClient {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(SmtcInner {
+                tx: None,
+                gen: 0,
+                last_spawn: None,
+                last_err_msg: String::new(),
+                last_err_log_sec: 0,
+                last_fallback_exe: String::new(),
+            }),
+        }
+    }
+
+    fn log_throttled(&self, context: &str, err: &str) {
+        let now = now_secs();
+        let should_log = if let Ok(mut g) = self.inner.lock() {
+            if g.last_err_msg != err || now.saturating_sub(g.last_err_log_sec) >= 30 {
+                g.last_err_msg = err.to_string();
+                g.last_err_log_sec = now;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_log {
+            log_error(context, err);
+        }
+    }
+
+    fn set_fallback_exe(&self, exe: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_fallback_exe = exe.to_string();
+        }
+    }
+
+    fn get_fallback_exe(&self) -> String {
+        self.inner
+            .lock()
+            .ok()
+            .map(|g| g.last_fallback_exe.clone())
+            .unwrap_or_default()
+    }
+
+    fn ensure_worker(&self, force_respawn: bool) -> Result<(std::sync::mpsc::Sender<SmtcJob>, u64), String> {
+        let mut g = self.inner.lock().map_err(|e| e.to_string())?;
+        if force_respawn {
+            let can_respawn = g
+                .last_spawn
+                .map(|t| t.elapsed().as_millis() >= 800)
+                .unwrap_or(true);
+            if can_respawn {
+                g.tx = None;
+            }
+        }
+        if let Some(ref tx) = g.tx {
+            return Ok((tx.clone(), g.gen));
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<SmtcJob>();
+        g.gen = g.gen.wrapping_add(1);
+        let gen = g.gen;
+        g.last_spawn = Some(std::time::Instant::now());
+        g.tx = Some(tx.clone());
+        drop(g);
+
+        std::thread::Builder::new()
+            .name(format!("smtc-worker-{gen}"))
+            .spawn(move || {
+                #[cfg(windows)]
+                {
+                    init_mta();
+                    let mut mgr_slot: Option<GlobalSystemMediaTransportControlsSessionManager> =
+                        None;
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            SmtcJob::GetMedia {
+                                cache,
+                                force_reset,
+                                retries,
+                                reply,
+                            } => {
+                                let res =
+                                    read_media_with_retry(&mut mgr_slot, &cache, force_reset, retries);
+                                let _ = reply.send(res);
+                            }
+                            SmtcJob::Action {
+                                action,
+                                fallback_aumid,
+                                cache,
+                                reply,
+                            } => {
+                                let outcome = handle_smtc_action_on_worker(
+                                    &mut mgr_slot,
+                                    &action,
+                                    &fallback_aumid,
+                                    &cache,
+                                );
+                                let _ = reply.send(outcome);
+                            }
+                            SmtcJob::Seek {
+                                position_sec,
+                                cache,
+                                reply,
+                            } => {
+                                let res = handle_smtc_seek_on_worker(
+                                    &mut mgr_slot,
+                                    position_sec,
+                                    &cache,
+                                );
+                                let _ = reply.send(res);
+                            }
+                            SmtcJob::GetAumid { reply } => {
+                                let res = (|| {
+                                    let mgr = ensure_smtc_manager(&mut mgr_slot, false)?;
+                                    let session = get_best_media_session(mgr)?;
+                                    session
+                                        .SourceAppUserModelId()
+                                        .map(|s| s.to_string())
+                                        .map_err(|e| e.to_string())
+                                })();
+                                if let Err(ref e) = res {
+                                    if is_recoverable_smtc_error(e) {
+                                        mgr_slot = None;
+                                    }
+                                }
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            SmtcJob::GetMedia { reply, .. } => {
+                                let _ = reply.send(Err("Windows only".into()));
+                            }
+                            SmtcJob::Action { reply, .. } => {
+                                let _ = reply.send(Err("Windows only".into()));
+                            }
+                            SmtcJob::Seek { reply, .. } => {
+                                let _ = reply.send(Err("Windows only".into()));
+                            }
+                            SmtcJob::GetAumid { reply } => {
+                                let _ = reply.send(Err("Windows only".into()));
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn SMTC worker: {e}"))?;
+
+        Ok((tx, gen))
+    }
+
+    fn detach_if_gen(&self, gen: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            if g.gen == gen {
+                g.tx = None;
+            }
+        }
+    }
+
+    fn get_media_raw(
+        &self,
+        cache: &Arc<Mutex<MediaCache>>,
+        force_reset: bool,
+        retries: u8,
+        timeout_ms: u64,
+    ) -> Result<MediaInfo, String> {
+        let (tx, gen) = self.ensure_worker(force_reset)?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if tx
+            .send(SmtcJob::GetMedia {
+                cache: cache.clone(),
+                force_reset,
+                retries,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            self.detach_if_gen(gen);
+            return Err("SMTC worker channel closed".into());
+        }
+        match reply_rx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
+            Ok(res) => res,
+            Err(_) => {
+                self.detach_if_gen(gen);
+                Err(format!("SMTC timed out after {timeout_ms}ms"))
+            }
+        }
+    }
+
+    fn get_media_with_fallback(
+        &self,
+        cache: &Arc<Mutex<MediaCache>>,
+        force_reset: bool,
+        retries: u8,
+        timeout_ms: u64,
+    ) -> (Result<MediaInfo, String>, bool, Option<String>) {
+        match self.get_media_raw(cache, force_reset, retries, timeout_ms) {
+            Ok(info) => {
+                self.set_fallback_exe("");
+                if let Ok(mut g) = self.inner.lock() {
+                    g.last_err_msg.clear();
+                }
+                (Ok(info), false, None)
+            }
+            Err(e) if is_no_session_error(&e) => {
+                self.set_fallback_exe("");
+                (Err(e), false, None)
+            }
+            Err(e) => {
+                self.log_throttled("get_media_info", &format!("SMTC failed: {e}"));
+                if let Some(fb) = detect_media_from_windows() {
+                    let exe = fb
+                        .source_app
+                        .strip_prefix("fallback:")
+                        .unwrap_or("")
+                        .to_string();
+                    self.set_fallback_exe(&exe);
+                    (Ok(fb), true, Some(e))
+                } else {
+                    self.set_fallback_exe("");
+                    (Err(e), false, None)
+                }
+            }
+        }
+    }
+
+    fn action(
+        &self,
+        action: String,
+        cache: &Arc<Mutex<MediaCache>>,
+    ) -> Result<SmtcActionOutcome, String> {
+        let fallback_aumid = self.get_fallback_exe();
+        let (tx, gen) = self.ensure_worker(false)?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if tx
+            .send(SmtcJob::Action {
+                action: action.clone(),
+                fallback_aumid: fallback_aumid.clone(),
+                cache: cache.clone(),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            self.detach_if_gen(gen);
+            return Err("SMTC worker channel closed".into());
+        }
+        match reply_rx.recv_timeout(std::time::Duration::from_millis(3800)) {
+            Ok(res) => res,
+            Err(_) => {
+                self.detach_if_gen(gen);
+                // Even if SMTC hung, still dispatch the media key / WM_APPCOMMAND fallback
+                #[cfg(windows)]
+                {
+                    let (used_appcmd, used_vk) = send_media_fallback(&fallback_aumid, &action);
+                    let fresh = detect_media_from_windows();
+                    Ok(SmtcActionOutcome {
+                        fresh,
+                        aumid: fallback_aumid,
+                        before_title: String::new(),
+                        is_next_enabled: None,
+                        is_prev_enabled: None,
+                        handled: false,
+                        used_appcmd,
+                        used_vk,
+                        smtc_error: Some("SMTC worker timed out".into()),
+                    })
+                }
+                #[cfg(not(windows))]
+                Err("SMTC worker timed out".into())
+            }
+        }
+    }
+
+    fn seek(&self, position_sec: f64, cache: &Arc<Mutex<MediaCache>>) -> Result<Option<MediaInfo>, String> {
+        let (tx, gen) = self.ensure_worker(false)?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if tx
+            .send(SmtcJob::Seek {
+                position_sec,
+                cache: cache.clone(),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            self.detach_if_gen(gen);
+            return Err("SMTC worker channel closed".into());
+        }
+        match reply_rx.recv_timeout(std::time::Duration::from_millis(2500)) {
+            Ok(res) => res,
+            Err(_) => {
+                self.detach_if_gen(gen);
+                Err("SMTC seek timed out".into())
+            }
+        }
+    }
+
+    fn get_aumid(&self) -> Result<String, String> {
+        let (tx, gen) = self.ensure_worker(false)?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if tx.send(SmtcJob::GetAumid { reply: reply_tx }).is_err() {
+            self.detach_if_gen(gen);
+            return Err("SMTC worker channel closed".into());
+        }
+        match reply_rx.recv_timeout(std::time::Duration::from_millis(2400)) {
+            Ok(res) => res,
+            Err(_) => {
+                self.detach_if_gen(gen);
+                Err("SMTC timed out".into())
+            }
+        }
     }
 }
 
 #[cfg(windows)]
-fn run_with_timeout<T: Send + 'static>(
-    timeout_ms: u64,
-    f: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
-    match rx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
-        Ok(res) => res,
-        Err(_) => Err(format!("timed out after {timeout_ms}ms")),
+fn send_media_fallback(aumid: &str, action: &str) -> (bool, bool) {
+    let fallback_vk = match action {
+        "next" => Some(VK_MEDIA_NEXT_TRACK),
+        "prev" => Some(VK_MEDIA_PREV_TRACK),
+        "toggle" | "play" | "pause" => Some(VK_MEDIA_PLAY_PAUSE),
+        "stop" => Some(VK_MEDIA_STOP),
+        _ => None,
+    };
+    let app_cmd = match action {
+        "next" => Some(11isize),                      // APPCOMMAND_MEDIA_NEXTTRACK
+        "prev" => Some(12isize),                      // APPCOMMAND_MEDIA_PREVIOUSTRACK
+        "stop" => Some(13isize),                      // APPCOMMAND_MEDIA_STOP
+        "toggle" | "play" | "pause" => Some(14isize), // APPCOMMAND_MEDIA_PLAY_PAUSE
+        _ => None,
+    };
+
+    let mut used_appcmd = false;
+    let mut used_vk = false;
+    if let Some(cmd) = app_cmd {
+        if !aumid.is_empty() {
+            used_appcmd = send_app_command_to_aumid(aumid, cmd);
+        }
     }
+    if !used_appcmd {
+        if let Some(vk) = fallback_vk {
+            used_vk = send_media_vk(vk).is_ok();
+        }
+    }
+    (used_appcmd, used_vk)
+}
+
+#[cfg(windows)]
+fn handle_smtc_action_on_worker(
+    mgr_slot: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
+    action: &str,
+    fallback_aumid: &str,
+    cache: &Arc<Mutex<MediaCache>>,
+) -> Result<SmtcActionOutcome, String> {
+    let mut smtc_error: Option<String> = None;
+    let manager_ok = match ensure_smtc_manager(mgr_slot, false) {
+        Ok(_) => true,
+        Err(e) => {
+            *mgr_slot = None;
+            smtc_error = Some(e);
+            false
+        }
+    };
+
+    let (before_opt, aumid, is_next_enabled, is_prev_enabled, session_exists) = if manager_ok {
+        let mgr = mgr_slot.as_ref().unwrap();
+        let sess_opt = get_best_media_session(mgr).ok();
+        let aumid_val = sess_opt
+            .as_ref()
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let controls = sess_opt
+            .as_ref()
+            .and_then(|s| s.GetPlaybackInfo().ok())
+            .and_then(|p| p.Controls().ok());
+        let next_en = controls.as_ref().and_then(|c| c.IsNextEnabled().ok());
+        let prev_en = controls.as_ref().and_then(|c| c.IsPreviousEnabled().ok());
+        let before = if sess_opt.is_some() {
+            read_media_from_manager(mgr, cache).ok()
+        } else {
+            None
+        };
+        (before, aumid_val, next_en, prev_en, sess_opt.is_some())
+    } else {
+        (None, fallback_aumid.to_string(), None, None, false)
+    };
+
+    let before_title = before_opt.as_ref().map(|m| m.title.clone()).unwrap_or_default();
+    let before_artist = before_opt.as_ref().map(|m| m.artist.clone()).unwrap_or_default();
+    let before_pos = before_opt.as_ref().map(|m| m.position_sec).unwrap_or(0.0);
+
+    let skip_allowed = match action {
+        "next" => is_next_enabled.unwrap_or(true),
+        "prev" => is_prev_enabled.unwrap_or(true),
+        _ => true,
+    };
+
+    let mut handled = false;
+    if session_exists && skip_allowed {
+        if let Some(ref mgr) = mgr_slot {
+            if let Ok(sess) = get_best_media_session(mgr) {
+                let op_res = match action {
+                    "toggle" => sess.TryTogglePlayPauseAsync(),
+                    "play" => sess.TryPlayAsync(),
+                    "pause" => sess.TryPauseAsync(),
+                    "stop" => sess.TryStopAsync(),
+                    "next" => sess.TrySkipNextAsync(),
+                    "prev" => sess.TrySkipPreviousAsync(),
+                    _ => return Ok(SmtcActionOutcome {
+                        fresh: before_opt,
+                        aumid,
+                        before_title,
+                        is_next_enabled,
+                        is_prev_enabled,
+                        handled: true,
+                        used_appcmd: false,
+                        used_vk: false,
+                        smtc_error,
+                    }),
+                };
+                match op_res.map_err(|e| e.to_string()).and_then(|op| await_winrt_op(op, 900)) {
+                    Ok(true) => handled = true,
+                    Ok(false) => {
+                        log_error(
+                            "media_control",
+                            &format!("SMTC action '{action}' on '{aumid}' returned false; falling back"),
+                        );
+                    }
+                    Err(e) => {
+                        log_error(
+                            "media_control",
+                            &format!("SMTC action '{action}' on '{aumid}' failed ({e}); falling back"),
+                        );
+                        smtc_error = Some(e);
+                        *mgr_slot = None;
+                    }
+                }
+            }
+        }
+    } else if session_exists && !skip_allowed {
+        log_info(
+            "media_control",
+            &format!(
+                "SMTC controls disabled for '{action}' on '{aumid}' (next={:?} prev={:?}); using fallbacks",
+                is_next_enabled, is_prev_enabled
+            ),
+        );
+    }
+
+    let mut used_appcmd = false;
+    let mut used_vk = false;
+    if !handled {
+        let target = if !aumid.is_empty() { aumid.as_str() } else { fallback_aumid };
+        let (ac, vk) = send_media_fallback(target, action);
+        used_appcmd = ac;
+        used_vk = vk;
+    }
+
+    let initial_wait = if action == "next" || action == "prev" {
+        520
+    } else {
+        220
+    };
+    std::thread::sleep(std::time::Duration::from_millis(initial_wait));
+
+    let mut fresh = if mgr_slot.is_some() {
+        read_media_with_retry(mgr_slot, cache, false, 0).ok()
+    } else {
+        detect_media_from_windows()
+    };
+
+    if (action == "next" || action == "prev")
+        && !used_vk
+        && !used_appcmd
+        && !before_title.is_empty()
+    {
+        let unchanged = fresh
+            .as_ref()
+            .map(|f| {
+                f.title == before_title
+                    && f.artist == before_artist
+                    && (f.position_sec - before_pos).abs() < 2.5
+            })
+            .unwrap_or(false);
+        if unchanged {
+            let (ac, vk) = send_media_fallback(&aumid, action);
+            used_appcmd = ac;
+            used_vk = vk;
+            log_info(
+                "media_control",
+                &format!(
+                    "Track unchanged after SMTC '{action}' on '{aumid}'; sent appcmd={used_appcmd} vk={used_vk}"
+                ),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(420));
+            fresh = if mgr_slot.is_some() {
+                read_media_with_retry(mgr_slot, cache, false, 0).ok()
+            } else {
+                detect_media_from_windows()
+            };
+        }
+    }
+
+    Ok(SmtcActionOutcome {
+        fresh,
+        aumid,
+        before_title,
+        is_next_enabled,
+        is_prev_enabled,
+        handled,
+        used_appcmd,
+        used_vk,
+        smtc_error,
+    })
+}
+
+#[cfg(windows)]
+fn handle_smtc_seek_on_worker(
+    mgr_slot: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
+    position_sec: f64,
+    cache: &Arc<Mutex<MediaCache>>,
+) -> Result<Option<MediaInfo>, String> {
+    let target_sec = position_sec.max(0.0);
+    let mgr = ensure_smtc_manager(mgr_slot, false)?;
+    let session = get_best_media_session(mgr)?;
+    let timeline = session.GetTimelineProperties().map_err(|e| e.to_string())?;
+    let start_ticks = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
+    let end_ticks = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
+    let mut req_ticks = start_ticks + (target_sec * 10_000_000.0).round() as i64;
+    if end_ticks > start_ticks {
+        req_ticks = req_ticks.clamp(start_ticks, end_ticks);
+    } else {
+        req_ticks = req_ticks.max(0);
+    }
+    let op = session
+        .TryChangePlaybackPositionAsync(req_ticks)
+        .map_err(|e| e.to_string())?;
+    match await_winrt_op(op, 1200) {
+        Ok(ok) => log_info("seek_media", &format!("seek={target_sec:.2}s ok={ok}")),
+        Err(e) => {
+            log_error("seek_media", &format!("seek={target_sec:.2}s failed: {e}"));
+            if is_recoverable_smtc_error(&e) {
+                *mgr_slot = None;
+            }
+            return Err(e);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    Ok(read_media_with_retry(mgr_slot, cache, false, 0).ok())
+}
+
+#[tauri::command]
+async fn get_media_info(state: State<'_, AppState>) -> Result<MediaInfo, String> {
+    let smtc = state.smtc.clone();
+    let cache = state.media_cache.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (res, _used_fallback, _smtc_err) = smtc.get_media_with_fallback(&cache, false, 1, 3200);
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn refresh_media(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<MediaRefreshResult, String> {
+    log_info("refresh_media", "manual/auto SMTC refresh triggered");
+    let smtc = state.smtc.clone();
+    let cache = state.media_cache.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        clear_media_cache(&cache);
+        let (res, used_fallback, smtc_err) = smtc.get_media_with_fallback(&cache, true, 2, 4200);
+        match res {
+            Ok(info) if used_fallback => {
+                let err_hint = smtc_err.unwrap_or_else(|| "SMTC unavailable".into());
+                log_info(
+                    "refresh_media",
+                    &format!(
+                        "fallback active '{}' ({}) because SMTC failed: {}",
+                        info.title, info.source_app, err_hint
+                    ),
+                );
+                MediaRefreshResult {
+                    media: Some(info),
+                    status: "fallback".into(),
+                    message: format!("Using window fallback (Windows SMTC error: {err_hint})"),
+                }
+            }
+            Ok(info) => {
+                log_info(
+                    "refresh_media",
+                    &format!(
+                        "fetched '{}' from '{}' thumb_len={}",
+                        info.title,
+                        info.source_app,
+                        info.thumbnail_b64.as_ref().map(|s| s.len()).unwrap_or(0)
+                    ),
+                );
+                MediaRefreshResult {
+                    media: Some(info),
+                    status: "ok".into(),
+                    message: "Media synced".into(),
+                }
+            }
+            Err(e) if is_no_session_error(&e) => {
+                log_info("refresh_media", "SMTC healthy; no active media session");
+                MediaRefreshResult {
+                    media: None,
+                    status: "empty".into(),
+                    message: "No active media session found".into(),
+                }
+            }
+            Err(e) => {
+                log_error("refresh_media", &format!("SMTC refresh failed: {e}"));
+                MediaRefreshResult {
+                    media: None,
+                    status: "error".into(),
+                    message: format!("Windows media service error: {e}"),
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let _ = app.emit("native:media", result.media.clone());
+    Ok(result)
 }
 
 #[cfg(windows)]
@@ -841,190 +1815,28 @@ async fn media_control(
     state: State<'_, AppState>,
 ) -> Result<Option<MediaInfo>, String> {
     log_info("media_control", &format!("received action='{action}'"));
+    let smtc = state.smtc.clone();
     let cache = state.media_cache.clone();
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         {
-            init_mta();
-            let manager = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .and_then(|op| op.get())
-            {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    log_error("media_control", &format!("SMTC manager request failed: {e}"));
-                    None
-                }
-            };
-
-            let session = manager
-                .as_ref()
-                .and_then(|m| match get_best_media_session(m) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        log_error("media_control", &format!("No SMTC session for '{action}': {e}"));
-                        None
-                    }
-                });
-
-            let before = get_media_info_blocking(&cache).ok();
-            let before_title = before.as_ref().map(|m| m.title.clone()).unwrap_or_default();
-            let before_artist = before.as_ref().map(|m| m.artist.clone()).unwrap_or_default();
-            let before_pos = before.as_ref().map(|m| m.position_sec).unwrap_or(0.0);
-            let aumid = session
-                .as_ref()
-                .and_then(|s| s.SourceAppUserModelId().ok())
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-
-            let controls = session
-                .as_ref()
-                .and_then(|s| s.GetPlaybackInfo().ok())
-                .and_then(|p| p.Controls().ok());
-            let is_next_enabled = controls.as_ref().and_then(|c| c.IsNextEnabled().ok());
-            let is_prev_enabled = controls.as_ref().and_then(|c| c.IsPreviousEnabled().ok());
-
-            let skip_allowed = match action.as_str() {
-                "next" => is_next_enabled.unwrap_or(true),
-                "prev" => is_prev_enabled.unwrap_or(true),
-                _ => true,
-            };
-
-            let mut handled = false;
-            if let Some(ref _sess) = session {
-                if !skip_allowed {
-                    log_info(
-                        "media_control",
-                        &format!(
-                            "SMTC controls disabled for '{action}' on '{aumid}' (next={:?} prev={:?}); using fallbacks",
-                            is_next_enabled, is_prev_enabled
-                        ),
-                    );
-                } else {
-                    let act = action.clone();
-                    let smtc_res = run_with_timeout(700, move || {
-                        init_mta();
-                        let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                            .map_err(|e| e.to_string())?
-                            .get()
-                            .map_err(|e| e.to_string())?;
-                        let s = get_best_media_session(&mgr)?;
-                        let r = match act.as_str() {
-                            "toggle" => s.TryTogglePlayPauseAsync().and_then(|op| op.get()),
-                            "play" => s.TryPlayAsync().and_then(|op| op.get()),
-                            "pause" => s.TryPauseAsync().and_then(|op| op.get()),
-                            "stop" => s.TryStopAsync().and_then(|op| op.get()),
-                            "next" => s.TrySkipNextAsync().and_then(|op| op.get()),
-                            "prev" => s.TrySkipPreviousAsync().and_then(|op| op.get()),
-                            _ => Ok(true),
-                        };
-                        r.map_err(|e| e.to_string())
-                    });
-                    match smtc_res {
-                        Ok(true) => handled = true,
-                        Ok(false) => {
-                            log_error(
-                                "media_control",
-                                &format!("SMTC action '{action}' on '{aumid}' returned false; falling back"),
-                            );
-                        }
-                        Err(e) => {
-                            log_error(
-                                "media_control",
-                                &format!("SMTC action '{action}' on '{aumid}' failed ({e}); falling back"),
-                            );
-                        }
-                    }
-                }
+            let outcome = smtc.action(action.clone(), &cache)?;
+            if let Some(ref e) = outcome.smtc_error {
+                smtc.log_throttled("media_control", &format!("SMTC error during '{action}': {e}"));
             }
-
-            let fallback_vk = match action.as_str() {
-                "next" => Some(VK_MEDIA_NEXT_TRACK),
-                "prev" => Some(VK_MEDIA_PREV_TRACK),
-                "toggle" | "play" | "pause" => Some(VK_MEDIA_PLAY_PAUSE),
-                "stop" => Some(VK_MEDIA_STOP),
-                _ => None,
-            };
-            let app_cmd = match action.as_str() {
-                "next" => Some(11isize),               // APPCOMMAND_MEDIA_NEXTTRACK
-                "prev" => Some(12isize),               // APPCOMMAND_MEDIA_PREVIOUSTRACK
-                "stop" => Some(13isize),               // APPCOMMAND_MEDIA_STOP
-                "toggle" | "play" | "pause" => Some(14isize), // APPCOMMAND_MEDIA_PLAY_PAUSE
-                _ => None,
-            };
-
-            let mut used_appcmd = false;
-            let mut used_vk = false;
-
-            if !handled {
-                if let Some(cmd) = app_cmd {
-                    used_appcmd = send_app_command_to_aumid(&aumid, cmd);
-                }
-                if !used_appcmd {
-                    if let Some(vk) = fallback_vk {
-                        if let Err(e) = send_media_vk(vk) {
-                            log_error(
-                                "media_control",
-                                &format!("Virtual key fallback for '{action}' failed: {e}"),
-                            );
-                            return Err(e);
-                        } else {
-                            used_vk = true;
-                        }
-                    }
-                }
-            }
-
-            // Wait so browser/player SMTC finishes updating title + artwork
-            let initial_wait = if action == "next" || action == "prev" {
-                600
-            } else {
-                250
-            };
-            std::thread::sleep(std::time::Duration::from_millis(initial_wait));
-            let mut fresh = get_media_info_blocking(&cache).ok();
-
-            // If SMTC reported Ok(true) but track did not change at all, try WM_APPCOMMAND (or extended VK if no window).
-            if (action == "next" || action == "prev") && !used_vk && !used_appcmd && !before_title.is_empty() {
-                let unchanged = fresh
-                    .as_ref()
-                    .map(|f| {
-                        f.title == before_title
-                            && f.artist == before_artist
-                            && (f.position_sec - before_pos).abs() < 2.5
-                    })
-                    .unwrap_or(false);
-                if unchanged {
-                    if let Some(cmd) = app_cmd {
-                        used_appcmd = send_app_command_to_aumid(&aumid, cmd);
-                    }
-                    if !used_appcmd {
-                        if let Some(vk) = fallback_vk {
-                            used_vk = send_media_vk(vk).is_ok();
-                        }
-                    }
-                    log_info(
-                        "media_control",
-                        &format!(
-                            "Track unchanged after SMTC '{action}' on '{aumid}'; sent appcmd={used_appcmd} vk={used_vk}"
-                        ),
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(450));
-                    fresh = get_media_info_blocking(&cache).ok();
-                }
-            }
-
+            let fresh = outcome.fresh.or_else(detect_media_from_windows);
             log_info(
                 "media_control",
                 &format!(
                     "action={} aumid='{}' next_en={:?} prev_en={:?} handled={} appcmd={} vk={} '{}' -> '{}' thumb_len={}",
                     action,
-                    aumid,
-                    is_next_enabled,
-                    is_prev_enabled,
-                    handled,
-                    used_appcmd,
-                    used_vk,
-                    before_title,
+                    outcome.aumid,
+                    outcome.is_next_enabled,
+                    outcome.is_prev_enabled,
+                    outcome.handled,
+                    outcome.used_appcmd,
+                    outcome.used_vk,
+                    outcome.before_title,
                     fresh.as_ref().map(|m| m.title.as_str()).unwrap_or(""),
                     fresh
                         .as_ref()
@@ -1033,7 +1845,6 @@ async fn media_control(
                         .unwrap_or(0)
                 ),
             );
-
             if let Some(ref info) = fresh {
                 let _ = app.emit("native:media", info.clone());
             }
@@ -1041,7 +1852,7 @@ async fn media_control(
         }
         #[cfg(not(windows))]
         {
-            let _ = (action, app, cache);
+            let _ = (action, app, smtc, cache);
             Err("Windows only".into())
         }
     })
@@ -1133,44 +1944,12 @@ async fn seek_media(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<MediaInfo>, String> {
+    let smtc = state.smtc.clone();
     let cache = state.media_cache.clone();
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         {
-            let target_sec = position_sec.max(0.0);
-            let res = run_with_timeout(700, move || {
-                init_mta();
-                let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                    .map_err(|e| e.to_string())?
-                    .get()
-                    .map_err(|e| e.to_string())?;
-                let session = get_best_media_session(&mgr)?;
-                let timeline = session.GetTimelineProperties().map_err(|e| e.to_string())?;
-                let start_ticks = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
-                let end_ticks = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
-                let mut req_ticks = start_ticks + (target_sec * 10_000_000.0).round() as i64;
-                if end_ticks > start_ticks {
-                    req_ticks = req_ticks.clamp(start_ticks, end_ticks);
-                } else {
-                    req_ticks = req_ticks.max(0);
-                }
-                let ok = session
-                    .TryChangePlaybackPositionAsync(req_ticks)
-                    .map_err(|e| e.to_string())?
-                    .get()
-                    .map_err(|e| e.to_string())?;
-                Ok(ok)
-            });
-            match res {
-                Ok(ok) => {
-                    log_info("seek_media", &format!("seek={target_sec:.2}s ok={ok}"));
-                }
-                Err(e) => {
-                    log_error("seek_media", &format!("seek={target_sec:.2}s failed: {e}"));
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            let fresh = get_media_info_blocking(&cache).ok();
+            let fresh = smtc.seek(position_sec, &cache)?;
             if let Some(ref info) = fresh {
                 let _ = app.emit("native:media", info.clone());
             }
@@ -1178,7 +1957,7 @@ async fn seek_media(
         }
         #[cfg(not(windows))]
         {
-            let _ = (position_sec, app, cache);
+            let _ = (position_sec, app, smtc, cache);
             Err("Windows only".into())
         }
     })
@@ -1255,37 +2034,23 @@ fn set_startup_enabled(enabled: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
-async fn open_media_app() -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(|| {
+async fn open_media_app(state: State<'_, AppState>) -> Result<(), String> {
+    let smtc = state.smtc.clone();
+    tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         {
-            init_mta();
-            let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .map_err(|e| {
-                    let msg = format!("SMTC manager request failed: {e}");
-                    log_error("open_media_app", &msg);
-                    msg
-                })?
-                .get()
-                .map_err(|e| {
-                    let msg = format!("SMTC manager get failed: {e}");
-                    log_error("open_media_app", &msg);
-                    msg
-                })?;
-
-            let session = get_best_media_session(&manager).map_err(|e| {
-                log_error("open_media_app", &e);
-                e
-            })?;
-
-            let aumid = session
-                .SourceAppUserModelId()
-                .map(|s| s.to_string())
-                .map_err(|e| {
-                    let msg = format!("Failed to read SourceAppUserModelId: {e}");
-                    log_error("open_media_app", &msg);
-                    msg
-                })?;
+            let aumid = match smtc.get_aumid() {
+                Ok(a) => a,
+                Err(e) => {
+                    let fb_exe = smtc.get_fallback_exe();
+                    if !fb_exe.is_empty() {
+                        fb_exe
+                    } else {
+                        smtc.log_throttled("open_media_app", &format!("SMTC failed: {e}"));
+                        return Err(e);
+                    }
+                }
+            };
 
             let (process_targets, launch_fallback) = aumid_to_targets(&aumid);
 
@@ -2595,6 +3360,7 @@ pub fn run() {
                 prev_thumb_hash: 0,
                 key_changed_at: None,
             })),
+            smtc: Arc::new(SmtcClient::new()),
             lan: lan_state,
             pill_rect,
             viewport_size,
@@ -2837,6 +3603,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             client_log,
             get_media_info,
+            refresh_media,
             media_control,
             seek_media,
             open_media_app,

@@ -49,7 +49,8 @@
 - **Smart Click-Through & DPI Scaling:** OS-level cursor watcher (`GetCursorPos` + `set_ignore_cursor_events`) derives the true CSS-to-physical scale from actual window size vs. `innerWidth`/`innerHeight`, preventing right-edge buttons (`⚙`, `📌`, `—`, `Next`, `Stop`) from ever becoming click-through under Windows display scaling or WebView2 zoom. Automatically re-centers on resolution/DPI changes.
 
 ### 2. Advanced Music Player & Interactive Audio Waveform
-- **Windows SMTC Integration:** Works with Spotify, YouTube / YouTube Music (Chrome, Brave, Edge, Firefox), VLC, Apple Music, and Windows Media Player — with automatic `WM_APPCOMMAND` and media-key fallbacks.
+- **Windows SMTC Integration:** Works with Spotify, YouTube / YouTube Music (Chrome, Brave, Edge, Firefox), VLC, Apple Music, and Windows Media Player — backed by a cached MTA worker with bounded timeouts, automatic reset/retry on COM errors (e.g. `0x80010002`), window-title fallback when SMTC is unavailable, and `WM_APPCOMMAND` / media-key fallbacks.
+- **Manual & Auto Refresh (`↻`):** Dedicated refresh button next to the Lyrics chip clears the cache, resets the SMTC session manager, and shows live sync status (plus automatic self-refresh after repeated errors). Decoupled polling ensures CPU/RAM/battery/volume updates never stall if SMTC is busy.
 - **Live Album Art & App Jump:** Cached thumbnail loading with stale-art detection after track skips. Click the artwork or track info to bring the source media app to the foreground.
 - **Controls:** Previous, Play/Pause, Next, Stop, and live WASAPI master volume slider.
 - **Interactive Seekable Waveform (`<canvas>`):**
@@ -136,7 +137,7 @@ notch-island/
 ```
 
 ### Native Tauri Commands (`src-tauri/src/lib.rs`)
-- **Media:** `get_media_info`, `media_control`, `seek_media`, `open_media_app`
+- **Media:** `get_media_info`, `refresh_media`, `media_control`, `seek_media`, `open_media_app`
 - **Audio & System:** `get_system_stats`, `get_audio_state`, `set_master_volume`, `toggle_mic_mute`
 - **Bluetooth & Clipboard:** `list_bluetooth_devices`, `toggle_bluetooth_radio`, `set_clipboard_text`, `get_clipboard_text`
 - **Window & Sync:** `update_pill_rect`, `set_notch_x_ratio`, `start_notch_drag`, `set_interaction_lock`, `set_hover_delay`, `open_settings_window`, `broadcast_config`, `hide_to_tray`, `open_external_url`

@@ -423,6 +423,32 @@
   }
   .lyrics-chip.hidden-opt { display: none; }
 
+  .media-refresh-btn {
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    border-radius: 99px;
+    width: 19px;
+    height: 18px;
+    padding: 0;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .media-refresh-btn svg { width: 10.5px; height: 10.5px; display: block; }
+  .media-refresh-btn:hover { color: #fff; border-color: rgba(255, 255, 255, 0.25); background: var(--card-hover); }
+  .media-refresh-btn.spinning { opacity: 0.75; pointer-events: none; color: #fff; }
+  .media-refresh-btn.spinning svg { animation: ghSpin 0.7s linear infinite; }
+  .media-refresh-btn.has-err {
+    color: var(--amber);
+    border-color: rgba(245, 158, 11, 0.45);
+    background: rgba(245, 158, 11, 0.12);
+  }
+  .track-artist.has-err { color: #fcd34d; }
+
   .controls { display: flex; gap: 4px; flex-shrink: 0; align-items: center; position: relative; z-index: 20; }
   .ctrl-btn {
     width: 28px; height: 28px;
@@ -855,6 +881,9 @@
           <div class="track-sub-row">
             <div class="track-artist" id="mediaArtist">Play Spotify, YouTube or VLC</div>
             <button type="button" class="lyrics-chip" id="lyricsToggleBtn" title="Show/Hide Synchronized Lyrics">Lyrics</button>
+            <button type="button" class="media-refresh-btn" id="mediaRefreshBtn" title="Refresh Media Session" aria-label="Refresh Media">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            </button>
           </div>
         </div>
         <div class="controls">
@@ -1836,10 +1865,81 @@
   if (trackInfoEl) {
     trackInfoEl.title = 'Click to open media app';
     trackInfoEl.addEventListener('click', (ev) => {
-      if (ev.target.closest('#lyricsToggleBtn')) return;
+      if (ev.target.closest('#lyricsToggleBtn, #mediaRefreshBtn')) return;
       openSourceMediaApp();
     });
   }
+
+  let lastMediaError = null;
+  const mediaRefreshBtn = document.getElementById('mediaRefreshBtn');
+  let mediaRefreshing = false;
+  const applyMediaErrorHint = () => {
+    const artistEl = document.getElementById('mediaArtist');
+    if (mediaRefreshBtn) {
+      mediaRefreshBtn.classList.toggle('has-err', Boolean(lastMediaError));
+      mediaRefreshBtn.title = lastMediaError
+        ? `Refresh Media Session (${lastMediaError})`
+        : 'Refresh Media Session';
+    }
+    if (!currentTrack.title && artistEl) {
+      if (lastMediaError) {
+        artistEl.textContent = 'Media sync issue — click ↻ to retry';
+        artistEl.classList.add('has-err');
+        artistEl.title = lastMediaError;
+      } else {
+        artistEl.textContent = 'Play Spotify, YouTube or VLC';
+        artistEl.classList.remove('has-err');
+        artistEl.title = '';
+      }
+    } else if (artistEl) {
+      artistEl.classList.remove('has-err');
+    }
+  };
+
+  const manualRefreshMedia = async (ev) => {
+    ev?.stopPropagation?.();
+    if (mediaRefreshing) return;
+    mediaRefreshing = true;
+    mediaRefreshBtn?.classList.add('spinning');
+    lastMediaClickAt = Date.now();
+    try {
+      if (!window.NativeIsland?.refreshMedia) {
+        showToast('Media refresh works in desktop app');
+        return;
+      }
+      const res = await window.NativeIsland.refreshMedia();
+      if (res?.status === 'ok') {
+        lastMediaError = null;
+        showToast(res.media?.title ? `Synced: ${res.media.title}` : 'Media synced');
+      } else if (res?.status === 'fallback') {
+        lastMediaError = null;
+        showToast('Synced via window fallback (SMTC busy)');
+      } else if (res?.status === 'empty') {
+        lastMediaError = null;
+        showToast('No active media playing');
+      } else if (res?.status === 'error') {
+        lastMediaError = res.message || 'Windows media service error';
+        showToast('SMTC error — check log or player');
+      }
+      applyMediaErrorHint();
+      window.dispatchEvent(new CustomEvent('native:media', { detail: res?.media || null }));
+    } catch (err) {
+      lastMediaError = String(err || 'Refresh failed');
+      applyMediaErrorHint();
+      showToast('Could not refresh media');
+    } finally {
+      setTimeout(() => {
+        mediaRefreshing = false;
+        mediaRefreshBtn?.classList.remove('spinning');
+      }, 300);
+    }
+  };
+  mediaRefreshBtn?.addEventListener('click', manualRefreshMedia);
+
+  window.addEventListener('native:media-error', ({ detail }) => {
+    lastMediaError = detail || null;
+    applyMediaErrorHint();
+  });
 
   // Volume slider
   const volSlider = document.getElementById('volSlider');
@@ -2638,12 +2738,13 @@
   // ========== NATIVE EVENTS ==========
   window.addEventListener('native:media', ({ detail: m }) => {
     const artEl = document.getElementById('mediaArt');
+    const artistEl = document.getElementById('mediaArtist');
     if (!m) {
       if (Date.now() - lastMediaClickAt < 700) return;
       isPlaying = false;
       currentTrack = { key: '', title: '', artist: '', album: '', duration: 0, basePos: 0, syncedAt: performance.now(), canSeek: false, thumbnail: null };
       document.getElementById('mediaTitle').textContent = 'No Active Media';
-      document.getElementById('mediaArtist').textContent = 'Play Spotify, YouTube or VLC';
+      applyMediaErrorHint();
       if (!island.classList.contains('toast-peek')) {
         document.getElementById('compactTitle').textContent = phoneConnected ? 'Phone Connected' : 'NotchIsland';
       }
@@ -2680,7 +2781,11 @@
     }
 
     document.getElementById('mediaTitle').textContent = currentTrack.title;
-    document.getElementById('mediaArtist').textContent = currentTrack.artist;
+    artistEl.textContent = currentTrack.artist;
+    artistEl.classList.remove('has-err');
+    artistEl.title = String(m.source_app || '').startsWith('fallback:')
+      ? 'Detected from player window (Windows SMTC unavailable)'
+      : '';
     if (!island.classList.contains('toast-peek')) {
       document.getElementById('compactTitle').textContent = currentTrack.title;
     }

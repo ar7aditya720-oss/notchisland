@@ -171,6 +171,7 @@
 
   window.NativeIsland = {
     getMedia: () => invoke('get_media_info'),
+    refreshMedia: () => invoke('refresh_media'),
     mediaAction: (action) => invoke('media_control', { action }),
     seekMedia: (positionSec) => invoke('seek_media', { positionSec }),
     openMediaApp: () => invoke('open_media_app'),
@@ -205,10 +206,10 @@
     kickRectSync,
   };
 
-  let polling = false;
+  let sysPolling = false;
   setInterval(async () => {
-    if (polling) return;
-    polling = true;
+    if (sysPolling) return;
+    sysPolling = true;
     try {
       const [stats, audio] = await Promise.all([
         window.NativeIsland.getStats().catch(() => null),
@@ -224,10 +225,61 @@
           })
         );
       }
-      const media = await window.NativeIsland.getMedia().catch(() => null);
-      window.dispatchEvent(new CustomEvent('native:media', { detail: media }));
     } finally {
-      polling = false;
+      sysPolling = false;
+    }
+  }, 1000);
+
+  let mediaPolling = false;
+  let mediaErrCount = 0;
+  let lastAutoRefreshAt = 0;
+  let hasMediaOnce = false;
+  const isNoSessionMsg = (err) => /no active media session/i.test(String(err || ''));
+
+  setInterval(async () => {
+    if (mediaPolling) return;
+    mediaPolling = true;
+    try {
+      try {
+        const media = await window.NativeIsland.getMedia();
+        mediaErrCount = 0;
+        hasMediaOnce = true;
+        window.dispatchEvent(new CustomEvent('native:media-error', { detail: null }));
+        window.dispatchEvent(new CustomEvent('native:media', { detail: media }));
+      } catch (err) {
+        const msg = String(err || '');
+        if (isNoSessionMsg(msg)) {
+          mediaErrCount = 0;
+          hasMediaOnce = true;
+          window.dispatchEvent(new CustomEvent('native:media-error', { detail: null }));
+          window.dispatchEvent(new CustomEvent('native:media', { detail: null }));
+        } else {
+          mediaErrCount += 1;
+          window.dispatchEvent(new CustomEvent('native:media-error', { detail: msg }));
+          if (!hasMediaOnce || mediaErrCount >= 2) {
+            window.dispatchEvent(new CustomEvent('native:media', { detail: null }));
+          }
+          // Self-healing auto-refresh when SMTC hits repeated errors (e.g. 0x80010002)
+          if (mediaErrCount >= 3 && Date.now() - lastAutoRefreshAt >= 10000) {
+            lastAutoRefreshAt = Date.now();
+            window.NativeIsland.clientLog?.('info', 'media_auto_refresh', `triggering auto-refresh after ${mediaErrCount} errors: ${msg}`);
+            try {
+              const res = await window.NativeIsland.refreshMedia();
+              if (res?.status === 'ok' || res?.status === 'empty' || res?.status === 'fallback') {
+                mediaErrCount = 0;
+              }
+              if (res?.status === 'error') {
+                window.dispatchEvent(new CustomEvent('native:media-error', { detail: res.message || msg }));
+              } else {
+                window.dispatchEvent(new CustomEvent('native:media-error', { detail: null }));
+              }
+              window.dispatchEvent(new CustomEvent('native:media', { detail: res?.media || null }));
+            } catch (_) {}
+          }
+        }
+      }
+    } finally {
+      mediaPolling = false;
     }
   }, 1000);
 })();
