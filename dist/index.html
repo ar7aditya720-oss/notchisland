@@ -606,7 +606,7 @@
 
   /* ===== 4. GitHub Contribution Widget ===== */
   .gh-hdr {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px;
   }
   .gh-user {
     display: inline-flex; align-items: center; gap: 6px;
@@ -619,45 +619,46 @@
     white-space: nowrap;
   }
   .gh-stats b { color: #fff; font-weight: 600; }
-  .gh-years {
-    display: flex; align-items: center; gap: 4px; margin-bottom: 6px;
-    overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none;
+  .gh-body {
+    display: flex; align-items: stretch; gap: 8px;
   }
-  .gh-years::-webkit-scrollbar { display: none; }
-  .gh-year-btn {
-    background: var(--card); color: var(--muted); border: 1px solid var(--border);
-    border-radius: 6px; padding: 2px 7px; font-size: 10px; font-weight: 600;
-    cursor: pointer; white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums;
-    transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
-  }
-  .gh-year-btn:hover { color: #fff; border-color: rgba(255, 255, 255, 0.22); background: var(--card-hover); }
-  .gh-year-btn.active {
-    background: rgba(var(--accent-rgb), 0.22);
-    border-color: rgba(var(--accent-rgb), 0.55);
-    color: #fff;
-  }
-  .gh-year-sep {
-    width: 1px; height: 12px; background: var(--border); flex-shrink: 0; margin: 0 2px;
-  }
-  #ghRefreshBtn.spinning { opacity: 0.65; pointer-events: none; }
-  #ghRefreshBtn.spinning .gh-refresh-ico { display: inline-block; animation: ghSpin 0.7s linear infinite; }
-  @keyframes ghSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
   .gh-grid-wrap {
+    flex: 1;
+    min-width: 0;
     background: var(--card);
     border: 1px solid var(--border);
     border-radius: 10px;
-    padding: 8px;
+    padding: 8px 9px 6px;
     overflow: hidden;
+  }
+  .gh-scroll {
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding-bottom: 3px;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+  }
+  .gh-scroll::-webkit-scrollbar { height: 3px; }
+  .gh-scroll::-webkit-scrollbar-track { background: transparent; }
+  .gh-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); border-radius: 3px; }
+  .gh-scroll::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
+  .gh-board {
+    width: max-content;
+    margin: 0 auto;
+    padding: 0 2px;
+  }
+  .gh-grid-wrap.is-year .gh-board {
+    margin: 0;
+    padding-right: 10px;
   }
   .gh-months {
     display: none;
-    grid-template-columns: repeat(var(--gh-cols, 53), 6px);
-    gap: 2px;
-    height: 11px;
-    margin-bottom: 3px;
-    justify-content: center;
-    font-size: 8.5px;
-    line-height: 11px;
+    grid-template-columns: repeat(var(--gh-cols, 53), 11px);
+    gap: 3px;
+    height: 13px;
+    margin-bottom: 4px;
+    font-size: 9.5px;
+    line-height: 13px;
     color: var(--muted);
     overflow: visible;
   }
@@ -666,36 +667,67 @@
   .gh-grid {
     display: grid;
     grid-auto-flow: column;
-    grid-template-rows: repeat(7, 1fr);
+    grid-template-rows: repeat(7, 11px);
     gap: 3px;
     justify-content: center;
   }
   .gh-grid-wrap.is-year .gh-grid {
-    grid-template-columns: repeat(var(--gh-cols, 53), 6px);
-    grid-template-rows: repeat(7, 6px);
-    gap: 2px;
+    grid-template-columns: repeat(var(--gh-cols, 53), 11px);
+    justify-content: start;
   }
   .gh-cell {
     width: 11px;
     height: 11px;
     border-radius: 2.5px;
-    background: rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.08);
     transition: transform 0.1s ease;
   }
-  .gh-grid-wrap.is-year .gh-cell {
-    width: 6px;
-    height: 6px;
-    border-radius: 1.5px;
-  }
   .gh-cell.pad { background: transparent; pointer-events: none; }
-  .gh-cell.future { background: rgba(255, 255, 255, 0.025); }
-  .gh-cell.today { outline: 1px solid rgba(255, 255, 255, 0.55); outline-offset: -0.5px; }
-  .gh-cell:hover { transform: scale(1.22); outline: 1px solid rgba(255, 255, 255, 0.45); position: relative; z-index: 2; }
-  .gh-grid-wrap.is-year .gh-cell:hover { transform: scale(1.45); }
+  .gh-cell.future { background: rgba(255, 255, 255, 0.045); }
+  .gh-cell.today { outline: 1px solid rgba(255, 255, 255, 0.65); outline-offset: -0.5px; }
+  .gh-cell:hover { transform: scale(1.22); outline: 1px solid rgba(255, 255, 255, 0.5); position: relative; z-index: 2; }
   .gh-cell[data-lvl="1"] { background: rgba(34, 197, 94, 0.28); }
   .gh-cell[data-lvl="2"] { background: rgba(34, 197, 94, 0.52); }
   .gh-cell[data-lvl="3"] { background: rgba(34, 197, 94, 0.76); }
   .gh-cell[data-lvl="4"] { background: #4ade80; }
+  .gh-years {
+    width: 58px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 132px;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .gh-years::-webkit-scrollbar { display: none; }
+  .gh-year-btn {
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    border-radius: 7px;
+    padding: 5px 8px;
+    font-size: 11px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+    transition: color 0.12s ease, background 0.12s ease;
+  }
+  .gh-year-btn:hover { color: #fff; background: var(--card-hover); }
+  .gh-year-btn.active {
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-weight: 600;
+  }
+  .gh-year-sep {
+    height: 1px; background: var(--border); flex-shrink: 0; margin: 2px 4px;
+  }
+  #ghRefreshBtn.spinning { opacity: 0.65; pointer-events: none; }
+  #ghRefreshBtn.spinning .gh-refresh-ico { display: inline-block; animation: ghSpin 0.7s linear infinite; }
+  @keyframes ghSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
   .gh-foot {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     font-size: 10px; color: var(--muted); margin-top: 6px;
@@ -897,10 +929,16 @@
           <button type="button" class="btn-sm" id="ghRefreshBtn" title="Refresh GitHub Activity"><span class="gh-refresh-ico">↻</span></button>
         </div>
       </div>
-      <div class="gh-years" id="ghYearsBar" role="tablist" aria-label="Contribution year"></div>
-      <div class="gh-grid-wrap is-year" id="ghGridWrap">
-        <div class="gh-months" id="ghMonths"></div>
-        <div class="gh-grid" id="ghGrid"></div>
+      <div class="gh-body">
+        <div class="gh-grid-wrap is-year" id="ghGridWrap">
+          <div class="gh-scroll" id="ghScroll">
+            <div class="gh-board">
+              <div class="gh-months" id="ghMonths"></div>
+              <div class="gh-grid" id="ghGrid"></div>
+            </div>
+          </div>
+        </div>
+        <div class="gh-years" id="ghYearsBar" role="tablist" aria-label="Contribution year"></div>
       </div>
       <div class="gh-foot">
         <span id="ghHoverInfo">Hover a square to inspect contributions</span>
@@ -1023,7 +1061,7 @@
     media: 396,
     sites: 416,
     notices: 382,
-    github: 476,
+    github: 416,
     shelf: 468,
     bt: 372,
     clip: 404,
@@ -1926,6 +1964,7 @@
 
   // ========== GITHUB CONTRIBUTION ACTIVITY WIDGET ==========
   const ghGridWrap = document.getElementById('ghGridWrap');
+  const ghScroll = document.getElementById('ghScroll');
   const ghMonths = document.getElementById('ghMonths');
   const ghGrid = document.getElementById('ghGrid');
   const ghYearsBar = document.getElementById('ghYearsBar');
@@ -2177,16 +2216,20 @@
     ghMonths.appendChild(monthsFrag);
 
     const frag = document.createDocumentFragment();
+    let todayColIndex = -1;
     for (let i = 0; i < startPad; i++) {
       const pad = document.createElement('div');
       pad.className = 'gh-cell pad';
       frag.appendChild(pad);
     }
-    yearDays.forEach((d) => {
+    yearDays.forEach((d, idx) => {
       const cell = document.createElement('div');
       let cls = 'gh-cell';
       if (d.isFuture) cls += ' future';
-      if (d.isToday) cls += ' today';
+      if (d.isToday) {
+        cls += ' today';
+        todayColIndex = Math.floor((startPad + idx) / 7);
+      }
       cell.className = cls;
       if (!d.isFuture && d.level > 0) cell.dataset.lvl = String(Math.min(4, d.level));
       if (d.isFuture) {
@@ -2204,9 +2247,29 @@
     }
     ghGrid.appendChild(frag);
 
+    // Position the horizontal scroll cleanly so the active part of the year is in view
+    requestAnimationFrame(() => {
+      const colStep = 14; // 11px cell + 3px gap
+      const maxScroll = Math.max(0, ghScroll.scrollWidth - ghScroll.clientWidth);
+      if (ghSelectedYear === curYrStr && todayColIndex >= 0) {
+        const target = Math.max(0, (todayColIndex - 14) * colStep);
+        ghScroll.scrollLeft = Math.min(maxScroll, target);
+      } else {
+        ghScroll.scrollLeft = maxScroll;
+      }
+    });
+
     ghDefaultSummary = opts.statusText || `${ghSelectedYear} · ${displayYearTotal} contribution${displayYearTotal === 1 ? '' : 's'} for @${githubUsername}`;
     ghHoverInfo.textContent = ghDefaultSummary;
   };
+
+  ghScroll.addEventListener('wheel', (e) => {
+    if (!ghGridWrap.classList.contains('is-year')) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      ghScroll.scrollLeft += e.deltaY;
+      e.preventDefault();
+    }
+  }, { passive: false });
 
   ghGrid.addEventListener('mouseleave', () => {
     ghHoverInfo.textContent = ghDefaultSummary;
