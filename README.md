@@ -43,7 +43,7 @@
   - **Idle:** Tiny horizontal pill showing status dot (green = mic live, amber = mic muted) and clock (or active Focus countdown).
   - **Live Media:** Expands subtly to display album artwork thumbnail, track title, and animated 4-bar equalizer.
   - **Notification Peek:** Widens temporarily (`304×36px`) to display alerts without forcing the full panel open.
-  - **Expanded Modules:** Resizes smoothly per tab — `weather` (`368px`), `bt` (`372px`), `notes` (`376px`), `notices` (`382px`), `media` (`396px`, or `414px` with Lyrics open), `clip` (`404px`), `github` (`408px`), `sites`/`sys` (`416px`), `shelf` (`468px`).
+  - **Expanded Modules:** Resizes smoothly per tab — `weather` (`368px`), `bt` (`372px`), `notes` (`376px`), `notices` (`382px`), `media` (`396px`, or `414px` with Lyrics open), `clip` (`404px`), `sites`/`sys` (`416px`), `shelf` (`468px`), `github` (`476px`).
 - **Auto-Hide Upward (Peek Strip):** Configurable **`0–60s` slider** (`0` = Never) plus quick preset chips (**Never**, **1s**, **2s**, **3s**, **5s**, **10s**, **30s**). Touching the top edge or peek strip smoothly reveals the notch.
 - **Drag Left ↔ Right Positioning:** Drag the notch bar horizontally from either the compact pill or the empty space in the expanded top bar (smooth native Win32 dragging, zero jitter). Position persists across launches, double-clicking the top bar snaps back to center, and a **Horizontal Position** slider (**Left / Center / Right**) is also available in Control Center.
 - **Smart Click-Through & DPI Scaling:** OS-level cursor watcher (`GetCursorPos` + `set_ignore_cursor_events`) derives the true CSS-to-physical scale from actual window size vs. `innerWidth`/`innerHeight`, preventing right-edge buttons (`⚙`, `📌`, `—`, `Next`, `Stop`) from ever becoming click-through under Windows display scaling or WebView2 zoom. Automatically re-centers on resolution/DPI changes.
@@ -68,11 +68,12 @@
 - Falls back honestly to plain (unsynced) lyrics or an unavailable message when offline or not found — never injects fake lyrics.
 
 ### 4. GitHub Contribution Activity Widget
-- Displays a compact **18-week (126-day) contribution heatmap**, total yearly contributions, and current streak.
-- Hover any square to inspect the exact contribution count and date.
-- Click the `@username` header to open that profile in your default browser.
+- Displays a **full-year Sunday–Saturday contribution heatmap** with aligned month labels (`Jan`–`Dec`), subtle styling for upcoming dates, and a highlight on today.
+- Includes a **GitHub-style year selector bar** (`2027`, `2026`, …) to switch between calendar years instantly, plus an **`18w` toggle** for the zoomed-in 18-week view.
+- Shows the selected year's total contributions and active streak (with cross-year rollover and local date handling), or the longest streak (`Best:`) when viewing past years.
+- Hover any square to inspect the exact contribution count and date; click `@username` to open that profile in your default browser.
 - Works for **any public GitHub username** (no login/token needed) — configure under **Control Center → Behavior & Startup → GitHub Username**.
-- Uses `https://github-contributions-api.jogruber.de/v4/<username>?y=last` with 30-minute `localStorage` caching and an offline fallback state.
+- Uses `https://github-contributions-api.jogruber.de/v4/<username>?y=all` with day-aware 30-minute `localStorage` caching and an offline fallback state.
 
 ### 5. All 10 Built-In Modules (Toggle & Reorder)
 | Module | Description |
@@ -206,7 +207,7 @@ Start-Process ".\NotchIsland.exe"
 - **Phone Drop** runs strictly over your local Wi-Fi/Hotspot (`http://<LAN-IP>:8787–8796/?t=<token>`) with a random pairing token. Files received from your phone are saved to `%USERPROFILE%\Downloads\NotchIsland`.
 - **Optional external requests** (only when you use them):
   - **Synced Lyrics:** `https://lrclib.net/api/get`
-  - **GitHub Activity:** `https://github-contributions-api.jogruber.de/v4/<username>?y=last`
+  - **GitHub Activity:** `https://github-contributions-api.jogruber.de/v4/<username>?y=all`
 - **Startup toggle** only writes/removes a single `NotchIsland` string entry under your current user registry key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) — no admin rights required.
 
 ---

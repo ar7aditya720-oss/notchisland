@@ -606,17 +606,42 @@
 
   /* ===== 4. GitHub Contribution Widget ===== */
   .gh-hdr {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px;
   }
   .gh-user {
     display: inline-flex; align-items: center; gap: 6px;
     font-size: 12px; font-weight: 600; color: #fff; cursor: pointer;
+    min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .gh-user:hover { text-decoration: underline; text-underline-offset: 2px; }
   .gh-stats {
-    display: flex; gap: 10px; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+    display: flex; gap: 9px; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .gh-stats b { color: #fff; font-weight: 600; }
+  .gh-years {
+    display: flex; align-items: center; gap: 4px; margin-bottom: 6px;
+    overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none;
+  }
+  .gh-years::-webkit-scrollbar { display: none; }
+  .gh-year-btn {
+    background: var(--card); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 6px; padding: 2px 7px; font-size: 10px; font-weight: 600;
+    cursor: pointer; white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums;
+    transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+  }
+  .gh-year-btn:hover { color: #fff; border-color: rgba(255, 255, 255, 0.22); background: var(--card-hover); }
+  .gh-year-btn.active {
+    background: rgba(var(--accent-rgb), 0.22);
+    border-color: rgba(var(--accent-rgb), 0.55);
+    color: #fff;
+  }
+  .gh-year-sep {
+    width: 1px; height: 12px; background: var(--border); flex-shrink: 0; margin: 0 2px;
+  }
+  #ghRefreshBtn.spinning { opacity: 0.65; pointer-events: none; }
+  #ghRefreshBtn.spinning .gh-refresh-ico { display: inline-block; animation: ghSpin 0.7s linear infinite; }
+  @keyframes ghSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
   .gh-grid-wrap {
     background: var(--card);
     border: 1px solid var(--border);
@@ -624,12 +649,31 @@
     padding: 8px;
     overflow: hidden;
   }
+  .gh-months {
+    display: none;
+    grid-template-columns: repeat(var(--gh-cols, 53), 6px);
+    gap: 2px;
+    height: 11px;
+    margin-bottom: 3px;
+    justify-content: center;
+    font-size: 8.5px;
+    line-height: 11px;
+    color: var(--muted);
+    overflow: visible;
+  }
+  .gh-months span { white-space: nowrap; pointer-events: none; }
+  .gh-grid-wrap.is-year .gh-months { display: grid; }
   .gh-grid {
     display: grid;
     grid-auto-flow: column;
     grid-template-rows: repeat(7, 1fr);
     gap: 3px;
     justify-content: center;
+  }
+  .gh-grid-wrap.is-year .gh-grid {
+    grid-template-columns: repeat(var(--gh-cols, 53), 6px);
+    grid-template-rows: repeat(7, 6px);
+    gap: 2px;
   }
   .gh-cell {
     width: 11px;
@@ -638,15 +682,25 @@
     background: rgba(255, 255, 255, 0.06);
     transition: transform 0.1s ease;
   }
-  .gh-cell:hover { transform: scale(1.22); outline: 1px solid rgba(255, 255, 255, 0.45); }
+  .gh-grid-wrap.is-year .gh-cell {
+    width: 6px;
+    height: 6px;
+    border-radius: 1.5px;
+  }
+  .gh-cell.pad { background: transparent; pointer-events: none; }
+  .gh-cell.future { background: rgba(255, 255, 255, 0.025); }
+  .gh-cell.today { outline: 1px solid rgba(255, 255, 255, 0.55); outline-offset: -0.5px; }
+  .gh-cell:hover { transform: scale(1.22); outline: 1px solid rgba(255, 255, 255, 0.45); position: relative; z-index: 2; }
+  .gh-grid-wrap.is-year .gh-cell:hover { transform: scale(1.45); }
   .gh-cell[data-lvl="1"] { background: rgba(34, 197, 94, 0.28); }
   .gh-cell[data-lvl="2"] { background: rgba(34, 197, 94, 0.52); }
   .gh-cell[data-lvl="3"] { background: rgba(34, 197, 94, 0.76); }
   .gh-cell[data-lvl="4"] { background: #4ade80; }
   .gh-foot {
-    display: flex; align-items: center; justify-content: space-between;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
     font-size: 10px; color: var(--muted); margin-top: 6px;
   }
+  #ghHoverInfo { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   /* ===== 5. Phone Drop / Shelf ===== */
   .shelf-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 7px; }
@@ -832,23 +886,25 @@
     <div class="panel" id="panel-github">
       <div class="gh-hdr">
         <div class="gh-user" id="ghProfileLink" title="Open GitHub Profile">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65S8.93 17.38 9 18v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></svg>
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65S8.93 17.38 9 18v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></svg>
           <span id="ghUsernameLabel">@ar7aditya720-oss</span>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;">
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
           <div class="gh-stats">
-            <span>Year: <b id="ghTotal">--</b></span>
-            <span>Streak: <b id="ghStreak">--</b></span>
+            <span><span id="ghTotalLabel">Year</span>: <b id="ghTotal">--</b></span>
+            <span id="ghStreakWrap"><span id="ghStreakLabel">Streak</span>: <b id="ghStreak">--</b></span>
           </div>
-          <button type="button" class="btn-sm" id="ghRefreshBtn" title="Refresh GitHub Activity">↻</button>
+          <button type="button" class="btn-sm" id="ghRefreshBtn" title="Refresh GitHub Activity"><span class="gh-refresh-ico">↻</span></button>
         </div>
       </div>
-      <div class="gh-grid-wrap">
+      <div class="gh-years" id="ghYearsBar" role="tablist" aria-label="Contribution year"></div>
+      <div class="gh-grid-wrap is-year" id="ghGridWrap">
+        <div class="gh-months" id="ghMonths"></div>
         <div class="gh-grid" id="ghGrid"></div>
       </div>
       <div class="gh-foot">
         <span id="ghHoverInfo">Hover a square to inspect contributions</span>
-        <span style="display:inline-flex;align-items:center;gap:3px;">
+        <span style="display:inline-flex;align-items:center;gap:3px;flex-shrink:0;">
           Less
           <span class="gh-cell" style="width:8px;height:8px;"></span>
           <span class="gh-cell" data-lvl="1" style="width:8px;height:8px;"></span>
@@ -967,7 +1023,7 @@
     media: 396,
     sites: 416,
     notices: 382,
-    github: 408,
+    github: 476,
     shelf: 468,
     bt: 372,
     clip: 404,
@@ -1869,58 +1925,303 @@
   renderNotices();
 
   // ========== GITHUB CONTRIBUTION ACTIVITY WIDGET ==========
+  const ghGridWrap = document.getElementById('ghGridWrap');
+  const ghMonths = document.getElementById('ghMonths');
   const ghGrid = document.getElementById('ghGrid');
+  const ghYearsBar = document.getElementById('ghYearsBar');
+  const ghTotalLabelEl = document.getElementById('ghTotalLabel');
   const ghTotalEl = document.getElementById('ghTotal');
+  const ghStreakLabelEl = document.getElementById('ghStreakLabel');
+  const ghStreakWrapEl = document.getElementById('ghStreakWrap');
   const ghStreakEl = document.getElementById('ghStreak');
   const ghHoverInfo = document.getElementById('ghHoverInfo');
   const ghUsernameLabel = document.getElementById('ghUsernameLabel');
+  const ghRefreshBtn = document.getElementById('ghRefreshBtn');
 
-  const renderGitHubData = (data) => {
-    const contribs = Array.isArray(data?.contributions) ? data.contributions : [];
-    const totalYear = Object.values(data?.total || {}).reduce((a, b) => a + Number(b || 0), 0);
-    ghTotalEl.textContent = contribs.length ? String(totalYear) : '--';
+  const GH_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const getLocalDateIso = (d = new Date()) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+  const ghCurrentYear = () => new Date().getFullYear();
 
-    // Compute current streak up to today/yesterday
-    let streak = 0;
-    const todayIso = new Date().toISOString().slice(0, 10);
-    const past = contribs.filter(c => c.date <= todayIso);
-    for (let i = past.length - 1; i >= 0; i--) {
-      if (past[i].count > 0) streak++;
-      else if (i === past.length - 1) continue; // allow 0 today so far
-      else break;
-    }
-    ghStreakEl.textContent = contribs.length ? `${streak}d` : '--';
+  let ghLastData = null;
+  let ghSelectedYear = String(ghCurrentYear()); // '2027', '2026', ... or 'last18w'
+  let ghYearPinnedByUser = false;
+  let ghLastSeenDay = getLocalDateIso();
+  let ghDefaultSummary = 'Hover a square to inspect contributions';
+  let ghLoading = false;
 
-    // Show last 18 weeks (126 days) nicely in a 7-row compact heatmap
-    const slice = past.slice(-126);
-    ghGrid.innerHTML = '';
-    if (!slice.length) {
-      ghHoverInfo.textContent = 'No contribution data available';
-      return;
-    }
-    const frag = document.createDocumentFragment();
-    slice.forEach((c) => {
-      const cell = document.createElement('div');
-      cell.className = 'gh-cell';
-      if (c.level > 0) cell.dataset.lvl = String(Math.min(4, c.level));
-      cell.addEventListener('mouseenter', () => {
-        ghHoverInfo.textContent = `${c.count} contribution${c.count === 1 ? '' : 's'} on ${c.date}`;
+  const getAvailableGitHubYears = (data) => {
+    const curYr = ghCurrentYear();
+    const years = new Set([curYr]);
+    if (data?.total && typeof data.total === 'object') {
+      Object.keys(data.total).forEach((k) => {
+        if (/^\d{4}$/.test(k)) years.add(Number(k));
       });
-      frag.appendChild(cell);
-    });
-    ghGrid.appendChild(frag);
-    ghHoverInfo.textContent = `Showing last 18 weeks for @${githubUsername}`;
+    }
+    if (Array.isArray(data?.contributions)) {
+      data.contributions.forEach((c) => {
+        const y = Number(String(c?.date || '').slice(0, 4));
+        if (y >= 2008 && y <= curYr) years.add(y);
+      });
+    }
+    return Array.from(years).sort((a, b) => b - a).map(String);
   };
 
-  let ghLoading = false;
+  const renderGitHubYearBar = (years) => {
+    ghYearsBar.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    years.forEach((yr) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'gh-year-btn' + (ghSelectedYear === yr ? ' active' : '');
+      btn.textContent = yr;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', ghSelectedYear === yr ? 'true' : 'false');
+      btn.title = `Show contributions for ${yr}`;
+      btn.addEventListener('click', () => {
+        ghSelectedYear = yr;
+        ghYearPinnedByUser = (yr !== String(ghCurrentYear()));
+        renderGitHubData(ghLastData);
+      });
+      frag.appendChild(btn);
+    });
+
+    const sep = document.createElement('span');
+    sep.className = 'gh-year-sep';
+    frag.appendChild(sep);
+
+    const lastBtn = document.createElement('button');
+    lastBtn.type = 'button';
+    lastBtn.className = 'gh-year-btn' + (ghSelectedYear === 'last18w' ? ' active' : '');
+    lastBtn.textContent = '18w';
+    lastBtn.setAttribute('role', 'tab');
+    lastBtn.setAttribute('aria-selected', ghSelectedYear === 'last18w' ? 'true' : 'false');
+    lastBtn.title = 'Show last 18 weeks (zoomed view)';
+    lastBtn.addEventListener('click', () => {
+      ghSelectedYear = 'last18w';
+      ghYearPinnedByUser = true;
+      renderGitHubData(ghLastData);
+    });
+    frag.appendChild(lastBtn);
+
+    ghYearsBar.appendChild(frag);
+  };
+
+  const computeCurrentStreak = (contribMap, todayIso) => {
+    let streak = 0;
+    const cursor = new Date(`${todayIso}T00:00:00`);
+    for (let step = 0; step < 3660; step++) {
+      const iso = getLocalDateIso(cursor);
+      const entry = contribMap.get(iso);
+      const count = Number(entry?.count || 0);
+      if (count > 0) {
+        streak++;
+      } else if (step === 0) {
+        // Allow 0 contributions so far today
+      } else {
+        break;
+      }
+      cursor.setDate(cursor.getDate() - 1);
+    }
+    return streak;
+  };
+
+  const computeLongestStreak = (days) => {
+    let best = 0;
+    let run = 0;
+    for (let i = 0; i < days.length; i++) {
+      if (Number(days[i].count || 0) > 0) {
+        run++;
+        if (run > best) best = run;
+      } else {
+        run = 0;
+      }
+    }
+    return best;
+  };
+
+  const bindCellHover = (cell, text) => {
+    cell.addEventListener('mouseenter', () => {
+      ghHoverInfo.textContent = text;
+    });
+  };
+
+  const renderGitHubData = (data, opts = {}) => {
+    const todayIso = getLocalDateIso();
+    const curYrStr = String(ghCurrentYear());
+    // Auto-rollover if the app stays open across midnight / New Year
+    if (todayIso.slice(0, 4) !== ghLastSeenDay.slice(0, 4) && !ghYearPinnedByUser) {
+      ghSelectedYear = curYrStr;
+    }
+    ghLastSeenDay = todayIso;
+
+    const contribs = Array.isArray(data?.contributions) ? data.contributions : [];
+    const contribMap = new Map();
+    contribs.forEach((c) => {
+      if (c && c.date) contribMap.set(c.date, c);
+    });
+
+    const years = getAvailableGitHubYears(data);
+    if (ghSelectedYear !== 'last18w' && !years.includes(ghSelectedYear)) {
+      ghSelectedYear = curYrStr;
+      ghYearPinnedByUser = false;
+    }
+    renderGitHubYearBar(years);
+
+    ghGrid.innerHTML = '';
+    ghMonths.innerHTML = '';
+    const hasData = contribs.length > 0 || (data?.total && typeof data.total === 'object');
+
+    if (ghSelectedYear === 'last18w') {
+      ghGridWrap.classList.remove('is-year');
+      const slice = [];
+      const cursor = new Date(`${todayIso}T00:00:00`);
+      cursor.setDate(cursor.getDate() - 125);
+      for (let i = 0; i < 126; i++) {
+        const iso = getLocalDateIso(cursor);
+        const entry = contribMap.get(iso);
+        slice.push({ date: iso, count: Number(entry?.count || 0), level: Number(entry?.level || 0) });
+        cursor.setDate(cursor.getDate() + 1);
+      }
+      const total18w = slice.reduce((a, b) => a + b.count, 0);
+      ghTotalLabelEl.textContent = '18w';
+      ghTotalEl.textContent = hasData ? String(total18w) : '--';
+      ghStreakLabelEl.textContent = 'Streak';
+      ghStreakWrapEl.title = 'Current consecutive contribution days';
+      ghStreakEl.textContent = hasData ? `${computeCurrentStreak(contribMap, todayIso)}d` : '--';
+
+      const frag = document.createDocumentFragment();
+      slice.forEach((c) => {
+        const cell = document.createElement('div');
+        cell.className = 'gh-cell' + (c.date === todayIso ? ' today' : '');
+        if (c.level > 0) cell.dataset.lvl = String(Math.min(4, c.level));
+        const suffix = c.date === todayIso ? ' (today)' : '';
+        bindCellHover(cell, `${c.count} contribution${c.count === 1 ? '' : 's'} on ${c.date}${suffix}`);
+        frag.appendChild(cell);
+      });
+      ghGrid.appendChild(frag);
+      ghDefaultSummary = opts.statusText || `Last 18 weeks · ${total18w} contributions`;
+      ghHoverInfo.textContent = ghDefaultSummary;
+      return;
+    }
+
+    // Full calendar year view (Jan 1 – Dec 31), aligned Sunday–Saturday like GitHub
+    ghGridWrap.classList.add('is-year');
+    const yearNum = Number(ghSelectedYear);
+    const jan1 = new Date(yearNum, 0, 1);
+    const dec31 = new Date(yearNum, 11, 31);
+    const startPad = jan1.getDay(); // 0=Sun..6=Sat
+    const endPad = 6 - dec31.getDay();
+    const yearDays = [];
+    let yearSum = 0;
+
+    const cursor = new Date(yearNum, 0, 1);
+    while (cursor.getFullYear() === yearNum) {
+      const iso = getLocalDateIso(cursor);
+      const entry = contribMap.get(iso);
+      const count = Number(entry?.count || 0);
+      const level = Number(entry?.level || 0);
+      yearSum += count;
+      yearDays.push({
+        date: iso,
+        month: cursor.getMonth(),
+        dayOfMonth: cursor.getDate(),
+        count,
+        level,
+        isFuture: iso > todayIso,
+        isToday: iso === todayIso,
+      });
+      cursor.setDate(cursor.getDate() + 1);
+    }
+
+    const totalSlots = startPad + yearDays.length + endPad;
+    const totalCols = Math.ceil(totalSlots / 7);
+    ghGridWrap.style.setProperty('--gh-cols', String(totalCols));
+
+    const apiYearTotal = data?.total && Object.prototype.hasOwnProperty.call(data.total, ghSelectedYear)
+      ? Number(data.total[ghSelectedYear] || 0)
+      : null;
+    const displayYearTotal = apiYearTotal !== null ? apiYearTotal : yearSum;
+
+    ghTotalLabelEl.textContent = ghSelectedYear;
+    ghTotalEl.textContent = hasData ? String(displayYearTotal) : '--';
+
+    if (ghSelectedYear === curYrStr) {
+      ghStreakLabelEl.textContent = 'Streak';
+      ghStreakWrapEl.title = 'Current consecutive contribution days';
+      ghStreakEl.textContent = hasData ? `${computeCurrentStreak(contribMap, todayIso)}d` : '--';
+    } else {
+      ghStreakLabelEl.textContent = 'Best';
+      ghStreakWrapEl.title = `Longest contribution streak in ${ghSelectedYear}`;
+      ghStreakEl.textContent = hasData ? `${computeLongestStreak(yearDays)}d` : '--';
+    }
+
+    // Place month labels at the exact column where each month begins
+    const monthsFrag = document.createDocumentFragment();
+    let prevLabelCol = -10;
+    yearDays.forEach((d, idx) => {
+      if (d.dayOfMonth !== 1) return;
+      const col = Math.floor((startPad + idx) / 7) + 1;
+      if (col - prevLabelCol < 3) return;
+      const lbl = document.createElement('span');
+      lbl.textContent = GH_MONTH_NAMES[d.month];
+      lbl.style.gridColumnStart = String(col);
+      lbl.style.gridRowStart = '1';
+      monthsFrag.appendChild(lbl);
+      prevLabelCol = col;
+    });
+    ghMonths.appendChild(monthsFrag);
+
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < startPad; i++) {
+      const pad = document.createElement('div');
+      pad.className = 'gh-cell pad';
+      frag.appendChild(pad);
+    }
+    yearDays.forEach((d) => {
+      const cell = document.createElement('div');
+      let cls = 'gh-cell';
+      if (d.isFuture) cls += ' future';
+      if (d.isToday) cls += ' today';
+      cell.className = cls;
+      if (!d.isFuture && d.level > 0) cell.dataset.lvl = String(Math.min(4, d.level));
+      if (d.isFuture) {
+        bindCellHover(cell, `Upcoming · ${d.date}`);
+      } else {
+        const suffix = d.isToday ? ' (today)' : '';
+        bindCellHover(cell, `${d.count} contribution${d.count === 1 ? '' : 's'} on ${d.date}${suffix}`);
+      }
+      frag.appendChild(cell);
+    });
+    for (let i = 0; i < endPad; i++) {
+      const pad = document.createElement('div');
+      pad.className = 'gh-cell pad';
+      frag.appendChild(pad);
+    }
+    ghGrid.appendChild(frag);
+
+    ghDefaultSummary = opts.statusText || `${ghSelectedYear} · ${displayYearTotal} contribution${displayYearTotal === 1 ? '' : 's'} for @${githubUsername}`;
+    ghHoverInfo.textContent = ghDefaultSummary;
+  };
+
+  ghGrid.addEventListener('mouseleave', () => {
+    ghHoverInfo.textContent = ghDefaultSummary;
+  });
+
   async function loadGitHubContributions(force = false) {
     const user = (githubUsername || 'ar7aditya720-oss').trim().replace(/^@/, '');
+    const todayIso = getLocalDateIso();
     ghUsernameLabel.textContent = '@' + user;
-    const cacheKey = `notch_gh_cache_${user.toLowerCase()}`;
+    const cacheKey = `notch_gh_all_v2_${user.toLowerCase()}`;
     if (!force) {
       try {
         const cached = JSON.parse(localStorage.getItem(cacheKey) || 'null');
-        if (cached && Date.now() - cached.at < 30 * 60 * 1000) {
+        if (cached && cached.day === todayIso && Date.now() - cached.at < 30 * 60 * 1000 && cached.data) {
+          ghLastData = cached.data;
           renderGitHubData(cached.data);
           return;
         }
@@ -1928,29 +2229,23 @@
     }
     if (ghLoading) return;
     ghLoading = true;
-    ghHoverInfo.textContent = `Loading @${user}...`;
+    ghRefreshBtn.classList.add('spinning');
+    ghHoverInfo.textContent = `Refreshing @${user}...`;
     try {
-      const res = await fetch(`https://github-contributions-api.jogruber.de/v4/${encodeURIComponent(user)}?y=last`);
+      const res = await fetch(`https://github-contributions-api.jogruber.de/v4/${encodeURIComponent(user)}?y=all`, { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
-      localStorage.setItem(cacheKey, JSON.stringify({ at: Date.now(), data }));
+      localStorage.setItem(cacheKey, JSON.stringify({ at: Date.now(), day: todayIso, data }));
+      ghLastData = data;
       renderGitHubData(data);
     } catch (_) {
-      ghHoverInfo.textContent = 'Offline or GitHub username not found';
-      if (!ghGrid.children.length) {
-        const frag = document.createDocumentFragment();
-        for (let i = 0; i < 126; i++) {
-          const cell = document.createElement('div');
-          cell.className = 'gh-cell';
-          frag.appendChild(cell);
-        }
-        ghGrid.appendChild(frag);
-      }
+      renderGitHubData(ghLastData, { statusText: 'Offline or GitHub username not found' });
     } finally {
       ghLoading = false;
+      ghRefreshBtn.classList.remove('spinning');
     }
   }
-  document.getElementById('ghRefreshBtn').onclick = () => loadGitHubContributions(true);
+  ghRefreshBtn.onclick = () => loadGitHubContributions(true);
   document.getElementById('ghProfileLink').onclick = () => openLink(`https://github.com/${encodeURIComponent(githubUsername || 'ar7aditya720-oss')}`);
 
   // ========== TWO-WAY PHONE DROP & SHELF ==========
@@ -2453,9 +2748,13 @@
       updateLiveCompactState();
     }
 
-    if (cfg.githubUsername && cfg.githubUsername !== githubUsername) {
-      githubUsername = cfg.githubUsername.trim();
+    const nextGhUser = typeof cfg.githubUsername === 'string' ? cfg.githubUsername.trim().replace(/^@/, '') : '';
+    if (nextGhUser && nextGhUser !== githubUsername) {
+      githubUsername = nextGhUser;
       ghUsernameLabel.textContent = '@' + githubUsername;
+      ghLastData = null;
+      ghSelectedYear = String(ghCurrentYear());
+      ghYearPinnedByUser = false;
       if (activeTab === 'github') loadGitHubContributions(true);
     }
 
